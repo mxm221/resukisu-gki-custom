@@ -263,8 +263,8 @@ jobs:
           rm -rf AnyKernel3/.git
 
           echo "克隆 SUSFS (分支: $SUSFS_BRANCH)..."
-          # ReSukiSU 改用 ShirkNeko susfs4ksu(含 add_sus_mount/add_try_umount 挂载隐藏)
-          git clone https://github.com/ShirkNeko/susfs4ksu.git -b "$SUSFS_BRANCH"
+          # 使用 simonpunk 官方 gitlab susfs4ksu (ShirkNeko 镜像已 404)
+          git clone https://gitlab.com/simonpunk/susfs4ksu.git -b "$SUSFS_BRANCH"
 
           # 检查是否启用自定义提交
           CONFIG_FILE="config/config"
@@ -447,8 +447,8 @@ jobs:
       - name: 添加 KernelSU
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
-          echo "添加 ReSukiSU..."
-          curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" | bash $BRANCH
+          echo "添加 ReSukiSU / BakaSU..."
+          curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash $BRANCH
 
           if [ -d "KernelSU/.git" ]; then
             KSU_LATEST_COMMIT_DATE=$(git -C KernelSU log -1 --date=format:'%Y-%m-%d %H:%M:%S %z' --format='%cd')
@@ -463,7 +463,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 "$GITHUB_WORKSPACE/scripts/duck_newline_same_cost.py" "$KERNEL_ROOT"
-          grep -n ksu_duck_newline_same_cost "$KERNEL_ROOT/KernelSU/kernel/feature/selinux_hide.c"
+          grep -rn ksu_duck_newline_same_cost "$KERNEL_ROOT/KernelSU/kernel/feature/"
 
       # ==================== 应用 SUSFS 补丁 ====================
       # SUSFS (Super User SUS FileSystem) 用于隐藏 root 痕迹

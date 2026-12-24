@@ -12,12 +12,14 @@ from pathlib import Path
 
 ROOT = Path(sys.argv[1] if len(sys.argv) > 1 else ".")
 CANDIDATES = [
+    ROOT / "KernelSU" / "kernel" / "feature" / "selinux_hide" / "selinux_hide_auto.c",
+    ROOT / "common" / "drivers" / "kernelsu" / "feature" / "selinux_hide" / "selinux_hide_auto.c",
     ROOT / "KernelSU" / "kernel" / "feature" / "selinux_hide.c",
     ROOT / "common" / "drivers" / "kernelsu" / "feature" / "selinux_hide.c",
 ]
 path = next((p for p in CANDIDATES if p.is_file()), None)
 if path is None:
-    sys.exit(f"selinux_hide.c not found under {ROOT}")
+    sys.exit(f"selinux_hide source not found under {ROOT}")
 
 text = path.read_text(encoding="utf-8")
 anchor = "    /* Obtain a SID for the context, if one was specified. */\n"
@@ -25,7 +27,22 @@ count = text.count(anchor)
 if count != 1:
     sys.exit(f"anchor count {count} in {path}, refuse to patch")
 
-block = """    /* ksu_duck_newline_same_cost: Duck app_zygote timing. A positive A-B
+if "security_context_to_sid_live(" in text:
+    block = """    /* ksu_duck_newline_same_cost: Duck app_zygote timing. A positive A-B
+     * median is Danger. B skips conversion because it starts with a newline.
+     * Convert a same-length copy first, then keep the original EINVAL path. */
+    if (size && str[0] == '\\n' && size < 256) {
+        char same[256];
+        u32 duck_sid = 0;
+
+        memcpy(same, str, size);
+        same[0] = 'u';
+        same[size] = '\\0';
+        (void)security_context_to_sid_live(same, size, &duck_sid);
+    }
+"""
+else:
+    block = """    /* ksu_duck_newline_same_cost: Duck app_zygote timing. A positive A-B
      * median is Danger. B skips conversion because it starts with a newline.
      * Convert a same-length copy first, then keep the original EINVAL path. */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0) || defined(KSU_COMPAT_HAS_SELINUX_POLICY_STRUCT)
