@@ -338,6 +338,34 @@ def patch_proc_stat(root: Path) -> list[str]:
     return ["include", "stat_btime_align"]
 
 
+def patch_proc_array(root: Path) -> list[str]:
+    rel = "fs/proc/array.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/ptrace.h>", "#include <linux/cred.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "task_state_hide_root_init_tracer",
+        "static inline void task_state(struct seq_file *m, struct pid_namespace *ns,",
+        "static inline void task_sig(",
+        "\ttracer = ptrace_parent(p);\n\tif (tracer)\n\t\ttpid = task_pid_nr_ns(tracer, ns);",
+        (
+            "\ttracer = ptrace_parent(p);\n"
+            "\tif (tracer) {\n"
+            "\t\ttpid = task_pid_nr_ns(tracer, ns);\n"
+            "\t\tif (tpid && !uid_eq(current_uid(), GLOBAL_ROOT_UID) &&\n"
+            "\t\t    uid_eq(__task_cred(tracer)->uid, GLOBAL_ROOT_UID) &&\n"
+            "\t\t    (p->tgid == 1 || ppid == 1))\n"
+            "\t\t\ttpid = 0;\n"
+            "\t}"
+        ),
+        "p->tgid == 1 || ppid == 1",
+    )
+    write_unix(p, text)
+    return ["include", "task_state_hide_root_init_tracer"]
+
+
 def patch_proc_base(root: Path) -> list[str]:
     rel = "fs/proc/base.c"
     p = root / rel
@@ -971,6 +999,7 @@ def main() -> int:
         ("fs/proc/meminfo.c", patch_proc_meminfo),
         ("fs/proc/uptime.c", patch_proc_uptime),
         ("fs/proc/stat.c", patch_proc_stat),
+        ("fs/proc/array.c", patch_proc_array),
         ("fs/proc/base.c", patch_proc_base),
         ("fs/proc/task_mmu.c", patch_proc_task_mmu),
         ("fs/proc_namespace.c", patch_proc_namespace),
