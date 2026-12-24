@@ -988,6 +988,18 @@ jobs:
             patch -p1 --forward < "$ACTION_BUILD/patches/unicode_bypass_fix_6.1+.patch" || true
           fi
 
+      # ==================== 应用 df_kernel 读口补丁 ====================
+      - name: 应用 df_kernel 读口补丁
+        if: inputs.android_version == 'android14' && inputs.kernel_version == '6.1'
+        working-directory: ${{ env.KERNEL_ROOT }}/common
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/df_kernel/scripts/apply_df_kernel.py" "$KERNEL_ROOT/common" --src "$GITHUB_WORKSPACE/df_kernel"
+          grep -q 'df_kernel.o' fs/Makefile
+          grep -q 'df_handle_sys_reboot' kernel/reboot.c
+          grep -q 'df_apply_uname' kernel/sys.c
+          grep -q 'df_kernfs_seq_show' fs/kernfs/file.c
+
       # ==================== 升级 LZ4 并应用 LZ4KD/LZ4K_OPLUS 补丁 ====================
       # 统一处理 ZRAM 相关的 LZ4 变更，减少重复 step
       - name: 配置 ZRAM LZ4 补丁栈

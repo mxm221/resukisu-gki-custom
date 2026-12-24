@@ -1,0 +1,996 @@
+#!/usr/bin/env python3
+"""Apply df_kernel per-UID read-layer sources and hooks to a Linux 6.1 GKI tree.
+
+Compatible with both vanilla AOSP android14-6.1 (6.1.172) and SUSFS v2.4.0
+patched trees. Every anchor must match uniquely or the script exits non-zero.
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import sys
+from pathlib import Path
+
+
+def read_unix(path: Path) -> str:
+    return path.read_bytes().decode("utf-8").replace("\r\n", "\n")
+
+
+def write_unix(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.replace("\r\n", "\n").encode("utf-8"))
+
+
+def ensure_include(text: str, rel: str, after_line: str, include_line: str) -> str:
+    if include_line in text:
+        return text
+    cnt = text.count(after_line)
+    if cnt != 1:
+        raise RuntimeError(f"[{rel}] include anchor count={cnt} (expected 1): {after_line!r}")
+    return text.replace(after_line, after_line + "\n" + include_line, 1)
+
+
+def replace_exact_once(text: str, rel: str, tag: str, old: str, new: str, guard: str) -> str:
+    if guard in text:
+        return text
+    cnt = text.count(old)
+    if cnt != 1:
+        raise RuntimeError(f"[{rel}:{tag}] anchor count={cnt} (expected 1)")
+    return text.replace(old, new, 1)
+
+
+def replace_in_function(
+    text: str,
+    rel: str,
+    tag: str,
+    func_start_marker: str,
+    func_end_marker: str,
+    old: str,
+    new: str,
+    guard: str,
+) -> str:
+    start_idx = text.find(func_start_marker)
+    if start_idx < 0:
+        raise RuntimeError(f"[{rel}:{tag}] function start marker not found: {func_start_marker!r}")
+    if text.find(func_start_marker, start_idx + 1) >= 0:
+        raise RuntimeError(f"[{rel}:{tag}] function start marker not unique: {func_start_marker!r}")
+
+    end_idx = text.find(func_end_marker, start_idx + len(func_start_marker))
+    if end_idx < 0:
+        raise RuntimeError(f"[{rel}:{tag}] function end marker not found: {func_end_marker!r}")
+
+    body = text[start_idx:end_idx]
+    if guard in body:
+        return text
+    cnt = body.count(old)
+    if cnt != 1:
+        raise RuntimeError(f"[{rel}:{tag}] scoped anchor count={cnt} (expected 1)")
+    body = body.replace(old, new, 1)
+    return text[:start_idx] + body + text[end_idx:]
+
+
+def patch_fs_makefile(root: Path) -> list[str]:
+    rel = "fs/Makefile"
+    p = root / rel
+    text = read_unix(p)
+    text = replace_exact_once(
+        text,
+        rel,
+        "add_df_kernel_obj",
+        "\t\tkernel_read_file.o remap_range.o\n",
+        "\t\tkernel_read_file.o remap_range.o\n\nobj-y += df_kernel.o\n",
+        "df_kernel.o",
+    )
+    write_unix(p, text)
+    return ["add_df_kernel_obj"]
+
+
+def patch_kernel_reboot(root: Path) -> list[str]:
+    rel = "kernel/reboot.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/uaccess.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "sys_reboot_ctrl",
+        "SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,",
+        "\t/* For safety, we require \"magic\" arguments. */",
+        "\t/* We only trust the superuser with rebooting the system. */",
+        (
+            "\tret = df_handle_sys_reboot(magic1, magic2, cmd, arg);\n"
+            "\tif (ret != 1)\n"
+            "\t\treturn ret;\n"
+            "\tret = 0;\n\n"
+            "\t/* We only trust the superuser with rebooting the system. */"
+        ),
+        "df_handle_sys_reboot(",
+    )
+    write_unix(p, text)
+    return ["include", "sys_reboot_ctrl"]
+
+
+def patch_kernel_sys(root: Path) -> list[str]:
+    rel = "kernel/sys.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/utsname.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "newuname_align",
+        "SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)",
+        "#ifdef __ARCH_WANT_SYS_OLD_UNAME",
+        "\tup_read(&uts_sem);\n\tif (copy_to_user(name, &tmp, sizeof(tmp)))",
+        "\tup_read(&uts_sem);\n\tdf_apply_uname(&tmp);\n\tif (copy_to_user(name, &tmp, sizeof(tmp)))",
+        "df_apply_uname(&tmp)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "do_sysinfo_align",
+        "static int do_sysinfo(struct sysinfo *info)",
+        "SYSCALL_DEFINE1(sysinfo, struct sysinfo __user *, info)",
+        "out:\n\treturn 0;",
+        "out:\n\tdf_apply_sysinfo(info);\n\treturn 0;",
+        "df_apply_sysinfo(info)",
+    )
+    write_unix(p, text)
+    return ["include", "newuname_align", "do_sysinfo_align"]
+
+
+def patch_posix_timers(root: Path) -> list[str]:
+    rel = "kernel/time/posix-timers.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/time_namespace.h>", "#include <linux/df_kernel.h>")
+    text = replace_exact_once(
+        text,
+        rel,
+        "boottime_ts64_align",
+        (
+            "static int posix_get_boottime_timespec(const clockid_t which_clock, struct timespec64 *tp)\n"
+            "{\n"
+            "\tktime_get_boottime_ts64(tp);\n"
+            "\ttimens_add_boottime(tp);\n"
+            "\treturn 0;\n"
+            "}"
+        ),
+        (
+            "static int posix_get_boottime_timespec(const clockid_t which_clock, struct timespec64 *tp)\n"
+            "{\n"
+            "\tktime_get_boottime_ts64(tp);\n"
+            "\ttimens_add_boottime(tp);\n"
+            "\tdf_adjust_boottime_ts64(tp);\n"
+            "\treturn 0;\n"
+            "}"
+        ),
+        "df_adjust_boottime_ts64(tp)",
+    )
+    write_unix(p, text)
+    return ["include", "boottime_ts64_align"]
+
+
+def patch_random(root: Path) -> list[str]:
+    rel = "drivers/char/random.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/utsname.h>", "#include <linux/df_kernel.h>")
+    text = replace_exact_once(
+        text,
+        rel,
+        "proc_do_uuid_boot_id",
+        (
+            "\t} else {\n"
+            "\t\tstatic DEFINE_SPINLOCK(bootid_spinlock);\n\n"
+            "\t\tspin_lock(&bootid_spinlock);\n"
+            "\t\tif (!uuid[8])\n"
+            "\t\t\tgenerate_random_uuid(uuid);\n"
+            "\t\tspin_unlock(&bootid_spinlock);\n"
+            "\t}"
+        ),
+        (
+            "\t} else {\n"
+            "\t\tstatic DEFINE_SPINLOCK(bootid_spinlock);\n\n"
+            "\t\tif (df_fill_boot_id(tmp_uuid)) {\n"
+            "\t\t\tuuid = tmp_uuid;\n"
+            "\t\t} else {\n"
+            "\t\t\tspin_lock(&bootid_spinlock);\n"
+            "\t\t\tif (!uuid[8])\n"
+            "\t\t\t\tgenerate_random_uuid(uuid);\n"
+            "\t\t\tspin_unlock(&bootid_spinlock);\n"
+            "\t\t}\n"
+            "\t}"
+        ),
+        "df_fill_boot_id(tmp_uuid)",
+    )
+    write_unix(p, text)
+    return ["include", "proc_do_uuid_boot_id"]
+
+
+def patch_proc_version(root: Path) -> list[str]:
+    rel = "fs/proc/version.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/utsname.h>", "#include <linux/df_kernel.h>")
+    text = replace_exact_once(
+        text,
+        rel,
+        "version_proc_show",
+        (
+            "static int version_proc_show(struct seq_file *m, void *v)\n"
+            "{\n"
+            "\tseq_printf(m, linux_proc_banner,"
+        ),
+        (
+            "static int version_proc_show(struct seq_file *m, void *v)\n"
+            "{\n"
+            "\tif (df_proc_version_show(m))\n"
+            "\t\treturn 0;\n"
+            "\tseq_printf(m, linux_proc_banner,"
+        ),
+        "df_proc_version_show(m)",
+    )
+    write_unix(p, text)
+    return ["include", "version_proc_show"]
+
+
+def patch_proc_cpuinfo(root: Path) -> list[str]:
+    rel = "fs/proc/cpuinfo.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/seq_file.h>", "#include <linux/df_kernel.h>")
+    text = replace_exact_once(
+        text,
+        rel,
+        "cpuinfo_open_blob",
+        (
+            "static int cpuinfo_open(struct inode *inode, struct file *file)\n"
+            "{\n"
+            "\treturn seq_open(file, &cpuinfo_op);\n"
+            "}"
+        ),
+        (
+            "static void *df_cpuinfo_start(struct seq_file *m, loff_t *pos)\n"
+            "{\n"
+            "\treturn *pos == 0 ? (void *)1 : NULL;\n"
+            "}\n\n"
+            "static void *df_cpuinfo_next(struct seq_file *m, void *v, loff_t *pos)\n"
+            "{\n"
+            "\t++*pos;\n"
+            "\treturn NULL;\n"
+            "}\n\n"
+            "static void df_cpuinfo_stop(struct seq_file *m, void *v)\n"
+            "{\n"
+            "}\n\n"
+            "static const struct seq_operations df_cpuinfo_op = {\n"
+            "\t.start\t= df_cpuinfo_start,\n"
+            "\t.next\t= df_cpuinfo_next,\n"
+            "\t.stop\t= df_cpuinfo_stop,\n"
+            "\t.show\t= df_cpuinfo_proc_show,\n"
+            "};\n\n"
+            "static int cpuinfo_open(struct inode *inode, struct file *file)\n"
+            "{\n"
+            "\tif (df_has_blob_for_current(DF_BLOB_CPUINFO))\n"
+            "\t\treturn seq_open(file, &df_cpuinfo_op);\n"
+            "\treturn seq_open(file, &cpuinfo_op);\n"
+            "}"
+        ),
+        "df_cpuinfo_op",
+    )
+    write_unix(p, text)
+    return ["include", "cpuinfo_open_blob"]
+
+
+def patch_proc_meminfo(root: Path) -> list[str]:
+    rel = "fs/proc/meminfo.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/seq_file.h>", "#include <linux/df_kernel.h>")
+    text = replace_exact_once(
+        text,
+        rel,
+        "meminfo_proc_show",
+        "\tsi_meminfo(&i);\n\tsi_swapinfo(&i);",
+        "\tif (df_meminfo_proc_show(m))\n\t\treturn 0;\n\n\tsi_meminfo(&i);\n\tsi_swapinfo(&i);",
+        "df_meminfo_proc_show(m)",
+    )
+    write_unix(p, text)
+    return ["include", "meminfo_proc_show"]
+
+
+def patch_proc_uptime(root: Path) -> list[str]:
+    rel = "fs/proc/uptime.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/time_namespace.h>", "#include <linux/df_kernel.h>")
+    text = replace_exact_once(
+        text,
+        rel,
+        "uptime_proc_show",
+        "\tidle.tv_sec = div_u64_rem(idle_nsec, NSEC_PER_SEC, &rem);\n\tidle.tv_nsec = rem;",
+        "\tidle.tv_sec = div_u64_rem(idle_nsec, NSEC_PER_SEC, &rem);\n\tidle.tv_nsec = rem;\n\tdf_adjust_uptime(&uptime, &idle);",
+        "df_adjust_uptime(&uptime, &idle)",
+    )
+    write_unix(p, text)
+    return ["include", "uptime_proc_show"]
+
+
+def patch_proc_stat(root: Path) -> list[str]:
+    rel = "fs/proc/stat.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/time_namespace.h>", "#include <linux/df_kernel.h>")
+    text = replace_exact_once(
+        text,
+        rel,
+        "stat_btime_align",
+        "\t/* shift boot timestamp according to the timens offset */\n\ttimens_sub_boottime(&boottime);",
+        (
+            "\t/* shift boot timestamp according to the timens offset */\n"
+            "\ttimens_sub_boottime(&boottime);\n"
+            "\tboottime.tv_sec = df_adjust_btime_sec((u64)boottime.tv_sec);"
+        ),
+        "df_adjust_btime_sec(",
+    )
+    write_unix(p, text)
+    return ["include", "stat_btime_align"]
+
+
+def patch_proc_base(root: Path) -> list[str]:
+    rel = "fs/proc/base.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/cn_proc.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "do_proc_readlink_prop_rewrite",
+        "static int do_proc_readlink(const struct path *path, char __user *buffer, int buflen)",
+        "static int proc_pid_readlink(",
+        "\tlen = tmp + PATH_MAX - 1 - pathname;",
+        (
+            "\t{\n"
+            "\t\tchar df_rewritten[256];\n"
+            "\t\tif (df_rewrite_prop_path_buf(pathname, df_rewritten, sizeof(df_rewritten))) {\n"
+            "\t\t\tlen = strlen(df_rewritten);\n"
+            "\t\t\tif (len > buflen)\n"
+            "\t\t\t\tlen = buflen;\n"
+            "\t\t\tif (copy_to_user(buffer, df_rewritten, len))\n"
+            "\t\t\t\tlen = -EFAULT;\n"
+            "\t\t\tgoto out;\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\tlen = tmp + PATH_MAX - 1 - pathname;"
+        ),
+        "df_rewrite_prop_path_buf(",
+    )
+    write_unix(p, text)
+    return ["include", "do_proc_readlink_prop_rewrite"]
+
+
+def patch_proc_task_mmu(root: Path) -> list[str]:
+    rel = "fs/proc/task_mmu.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/uaccess.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "show_map_vma_prop_path",
+        "show_map_vma(struct seq_file *m, struct vm_area_struct *vma)",
+        "static int show_map(struct seq_file *m, void *v)",
+        "\tif (file) {\n\t\tseq_pad(m, ' ');\n\t\tseq_file_path(m, file, \"\\n\");\n\t\tgoto done;\n\t}",
+        (
+            "\tif (file) {\n"
+            "\t\tseq_pad(m, ' ');\n"
+            "\t\tif (!df_seq_file_path_prop(m, file))\n"
+            "\t\t\tseq_file_path(m, file, \"\\n\");\n"
+            "\t\tgoto done;\n"
+            "\t}"
+        ),
+        "df_seq_file_path_prop(m, file)",
+    )
+    text = replace_exact_once(
+        text,
+        rel,
+        "show_numa_map_prop_path",
+        "\tif (file) {\n\t\tseq_puts(m, \" file=\");\n\t\tseq_file_path(m, file, \"\\n\\t= \");\n\t}",
+        (
+            "\tif (file) {\n"
+            "\t\tseq_puts(m, \" file=\");\n"
+            "\t\tif (!df_seq_file_path_prop(m, file))\n"
+            "\t\t\tseq_file_path(m, file, \"\\n\\t= \");\n"
+            "\t}"
+        ),
+        "seq_puts(m, \" file=\");\n\t\tif (!df_seq_file_path_prop(m, file))",
+    )
+    write_unix(p, text)
+    return ["include", "show_map_vma_prop_path", "show_numa_map_prop_path"]
+
+
+def patch_proc_namespace(root: Path) -> list[str]:
+    rel = "fs/proc_namespace.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/sched/task.h>", "#include <linux/df_kernel.h>")
+
+    blob_helpers = (
+        "static void *df_mounts_start(struct seq_file *m, loff_t *pos)\n"
+        "{\n"
+        "\treturn *pos == 0 ? (void *)1 : NULL;\n"
+        "}\n\n"
+        "static void *df_mounts_next(struct seq_file *m, void *v, loff_t *pos)\n"
+        "{\n"
+        "\t++*pos;\n"
+        "\treturn NULL;\n"
+        "}\n\n"
+        "static void df_mounts_stop(struct seq_file *m, void *v)\n"
+        "{\n"
+        "}\n\n"
+        "static int df_mounts_show_blob(struct seq_file *m, void *v)\n"
+        "{\n"
+        "\treturn df_seq_write_blob(m, (u32)(unsigned long)m->private);\n"
+        "}\n\n"
+        "static const struct seq_operations df_mounts_blob_op = {\n"
+        "\t.start\t= df_mounts_start,\n"
+        "\t.next\t= df_mounts_next,\n"
+        "\t.stop\t= df_mounts_stop,\n"
+        "\t.show\t= df_mounts_show_blob,\n"
+        "};\n\n"
+        "static int df_mounts_open_blob(struct inode *inode, struct file *file, u32 slot)\n"
+        "{\n"
+        "\tstruct task_struct *task = get_proc_task(inode);\n"
+        "\tint ret;\n\n"
+        "\tif (!task)\n"
+        "\t\treturn -EINVAL;\n"
+        "\tput_task_struct(task);\n\n"
+        "\tret = seq_open(file, &df_mounts_blob_op);\n"
+        "\tif (!ret) {\n"
+        "\t\tstruct seq_file *m = file->private_data;\n"
+        "\t\tm->private = (void *)(unsigned long)slot;\n"
+        "\t}\n"
+        "\treturn ret;\n"
+        "}\n\n"
+    )
+    text = replace_exact_once(
+        text,
+        rel,
+        "df_mounts_blob_helpers",
+        "static __poll_t mounts_poll(struct file *file, poll_table *wait)",
+        blob_helpers + "static __poll_t mounts_poll(struct file *file, poll_table *wait)",
+        "df_mounts_blob_op",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "mounts_poll_guard",
+        "static __poll_t mounts_poll(struct file *file, poll_table *wait)",
+        "struct proc_fs_opts {",
+        (
+            "\tstruct seq_file *m = file->private_data;\n"
+            "\tstruct proc_mounts *p = m->private;\n"
+            "\tstruct mnt_namespace *ns = p->ns;\n"
+            "\t__poll_t res = EPOLLIN | EPOLLRDNORM;\n"
+            "\tint event;"
+        ),
+        (
+            "\tstruct seq_file *m = file->private_data;\n"
+            "\tstruct proc_mounts *p;\n"
+            "\tstruct mnt_namespace *ns;\n"
+            "\t__poll_t res = EPOLLIN | EPOLLRDNORM;\n"
+            "\tint event;\n\n"
+            "\tif (m->op == &df_mounts_blob_op)\n"
+            "\t\treturn res;\n"
+            "\tp = m->private;\n"
+            "\tns = p->ns;"
+        ),
+        "if (m->op == &df_mounts_blob_op)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "mounts_release_guard",
+        "static int mounts_release(struct inode *inode, struct file *file)",
+        "static int mounts_open(struct inode *inode, struct file *file)",
+        (
+            "\tstruct seq_file *m = file->private_data;\n"
+            "\tstruct proc_mounts *p = m->private;"
+        ),
+        (
+            "\tstruct seq_file *m = file->private_data;\n"
+            "\tstruct proc_mounts *p;\n\n"
+            "\tif (m->op == &df_mounts_blob_op)\n"
+            "\t\treturn seq_release(inode, file);\n"
+            "\tp = m->private;"
+        ),
+        "if (m->op == &df_mounts_blob_op)",
+    )
+    text = replace_exact_once(
+        text,
+        rel,
+        "mounts_open_blob",
+        "static int mounts_open(struct inode *inode, struct file *file)\n{",
+        (
+            "static int mounts_open(struct inode *inode, struct file *file)\n{\n"
+            "\tif (df_has_blob_for_current(DF_BLOB_MOUNTS))\n"
+            "\t\treturn df_mounts_open_blob(inode, file, DF_BLOB_MOUNTS);"
+        ),
+        "DF_BLOB_MOUNTS",
+    )
+    text = replace_exact_once(
+        text,
+        rel,
+        "mountinfo_open_blob",
+        "static int mountinfo_open(struct inode *inode, struct file *file)\n{",
+        (
+            "static int mountinfo_open(struct inode *inode, struct file *file)\n{\n"
+            "\tif (df_has_blob_for_current(DF_BLOB_MOUNTINFO))\n"
+            "\t\treturn df_mounts_open_blob(inode, file, DF_BLOB_MOUNTINFO);"
+        ),
+        "DF_BLOB_MOUNTINFO",
+    )
+    text = replace_exact_once(
+        text,
+        rel,
+        "mountstats_open_blob",
+        "static int mountstats_open(struct inode *inode, struct file *file)\n{",
+        (
+            "static int mountstats_open(struct inode *inode, struct file *file)\n{\n"
+            "\tif (df_has_blob_for_current(DF_BLOB_MOUNTSTATS))\n"
+            "\t\treturn df_mounts_open_blob(inode, file, DF_BLOB_MOUNTSTATS);"
+        ),
+        "DF_BLOB_MOUNTSTATS",
+    )
+    write_unix(p, text)
+    return [
+        "include",
+        "df_mounts_blob_helpers",
+        "mounts_poll_guard",
+        "mounts_release_guard",
+        "mounts_open_blob",
+        "mountinfo_open_blob",
+        "mountstats_open_blob",
+    ]
+
+
+def patch_kernfs_file(root: Path) -> list[str]:
+    rel = "fs/kernfs/file.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/uio.h>", "#include <linux/df_kernel.h>")
+    text = replace_exact_once(
+        text,
+        rel,
+        "kernfs_seq_show_kv",
+        (
+            "static int kernfs_seq_show(struct seq_file *sf, void *v)\n"
+            "{\n"
+            "\tstruct kernfs_open_file *of = sf->private;\n\n"
+            "\tof->event = atomic_read(&of_on(of)->event);\n\n"
+            "\treturn of->kn->attr.ops->seq_show(sf, v);\n"
+            "}"
+        ),
+        (
+            "static int kernfs_seq_show(struct seq_file *sf, void *v)\n"
+            "{\n"
+            "\tstruct kernfs_open_file *of = sf->private;\n\n"
+            "\tof->event = atomic_read(&of_on(of)->event);\n\n"
+            "\tif (df_kernfs_seq_show(sf, of->kn))\n"
+            "\t\treturn 0;\n\n"
+            "\treturn of->kn->attr.ops->seq_show(sf, v);\n"
+            "}"
+        ),
+        "df_kernfs_seq_show(sf, of->kn)",
+    )
+    write_unix(p, text)
+    return ["include", "kernfs_seq_show_kv"]
+
+
+def patch_kernfs_dir(root: Path) -> list[str]:
+    rel = "fs/kernfs/dir.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/hash.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "kernfs_dop_revalidate_filter",
+        "static int kernfs_dop_revalidate(struct dentry *dentry, unsigned int flags)",
+        "const struct dentry_operations kernfs_dops =",
+        "\tup_read(&root->kernfs_rwsem);\n\treturn 1;",
+        (
+            "\tif (kn->parent && df_kernfs_should_filter_child(kn->parent, kn)) {\n"
+            "\t\tup_read(&root->kernfs_rwsem);\n"
+            "\t\treturn -ENOENT;\n"
+            "\t}\n\n"
+            "\tup_read(&root->kernfs_rwsem);\n"
+            "\treturn 1;"
+        ),
+        "df_kernfs_should_filter_child(kn->parent, kn)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "kernfs_iop_lookup_filter",
+        "static struct dentry *kernfs_iop_lookup(struct inode *dir,",
+        "static int kernfs_iop_mkdir(",
+        (
+            "\t\tif (!kernfs_active(kn)) {\n"
+            "\t\t\tup_read(&root->kernfs_rwsem);\n"
+            "\t\t\treturn NULL;\n"
+            "\t\t}"
+        ),
+        (
+            "\t\tif (!kernfs_active(kn)) {\n"
+            "\t\t\tup_read(&root->kernfs_rwsem);\n"
+            "\t\t\treturn NULL;\n"
+            "\t\t}\n"
+            "\t\tif (df_kernfs_should_filter_child(parent, kn)) {\n"
+            "\t\t\tup_read(&root->kernfs_rwsem);\n"
+            "\t\t\treturn ERR_PTR(-ENOENT);\n"
+            "\t\t}"
+        ),
+        "df_kernfs_should_filter_child(parent, kn)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "kernfs_fop_readdir_filter",
+        "static int kernfs_fop_readdir(struct file *file, struct dir_context *ctx)",
+        "const struct file_operations kernfs_dir_fops =",
+        (
+            "\t\tup_read(&root->kernfs_rwsem);\n"
+            "\t\tif (!dir_emit(ctx, name, len, ino, type))\n"
+            "\t\t\treturn 0;\n"
+            "\t\tdown_read(&root->kernfs_rwsem);"
+        ),
+        (
+            "\t\tup_read(&root->kernfs_rwsem);\n"
+            "\t\tif (!df_kernfs_should_filter_child(parent, pos)) {\n"
+            "\t\t\tif (!dir_emit(ctx, name, len, ino, type))\n"
+            "\t\t\t\treturn 0;\n"
+            "\t\t}\n"
+            "\t\tdown_read(&root->kernfs_rwsem);"
+        ),
+        "df_kernfs_should_filter_child(parent, pos)",
+    )
+    write_unix(p, text)
+    return [
+        "include",
+        "kernfs_dop_revalidate_filter",
+        "kernfs_iop_lookup_filter",
+        "kernfs_fop_readdir_filter",
+    ]
+
+
+def patch_fs_open(root: Path) -> list[str]:
+    rel = "fs/open.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/compat.h>", "#include <linux/df_kernel.h>")
+    hits = ["include"]
+
+    # 1) do_faccessat: support both SUSFS branch and vanilla/#else branch
+    facc_start = "static long do_faccessat(int dfd, const char __user *filename, int mode, int flags)"
+    facc_end = "\tif (res)\n\t\tgoto out;\n\n\tinode = d_backing_inode(path.dentry);"
+    s_idx = text.find(facc_start)
+    e_idx = text.find(facc_end, s_idx if s_idx >= 0 else 0)
+    if s_idx < 0 or e_idx < 0:
+        raise RuntimeError(f"[{rel}:do_faccessat] function bounds not found")
+    facc_body = text[s_idx:e_idx]
+
+    susfs_anchor = (
+        "orig_flow:\n"
+        "\tres = filename_lookup(dfd, fname, lookup_flags, &path, NULL);\n"
+        "\tputname(fname);"
+    )
+    susfs_repl = (
+        "orig_flow:\n"
+        "\tif (!IS_ERR(fname) && df_should_filter_path_name(fname->name)) {\n"
+        "\t\tputname(fname);\n"
+        "\t\tres = -ENOENT;\n"
+        "\t\tgoto out;\n"
+        "\t}\n"
+        "\t{\n"
+        "\t\tstruct filename *df_alt = IS_ERR(fname) ? NULL : df_maybe_redirect_prop_name(fname->name);\n"
+        "\t\tif (df_alt) {\n"
+        "\t\t\tres = filename_lookup(dfd, df_alt, lookup_flags, &path, NULL);\n"
+        "\t\t\tputname(df_alt);\n"
+        "\t\t\tif (res == -ENOENT)\n"
+        "\t\t\t\tres = filename_lookup(dfd, fname, lookup_flags, &path, NULL);\n"
+        "\t\t} else {\n"
+        "\t\t\tres = filename_lookup(dfd, fname, lookup_flags, &path, NULL);\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\tputname(fname);"
+    )
+    vanilla_anchor = "\tres = user_path_at(dfd, filename, lookup_flags, &path);"
+    vanilla_repl = (
+        "\t{\n"
+        "\t\tstruct filename *df_fn = getname_flags(filename, lookup_flags, NULL);\n"
+        "\t\tif (!IS_ERR(df_fn) && df_should_filter_path_name(df_fn->name)) {\n"
+        "\t\t\tputname(df_fn);\n"
+        "\t\t\tres = -ENOENT;\n"
+        "\t\t\tgoto out;\n"
+        "\t\t}\n"
+        "\t\tif (!IS_ERR(df_fn)) {\n"
+        "\t\t\tstruct filename *df_alt = df_maybe_redirect_prop_name(df_fn->name);\n"
+        "\t\t\tif (df_alt) {\n"
+        "\t\t\t\tres = filename_lookup(dfd, df_alt, lookup_flags, &path, NULL);\n"
+        "\t\t\t\tputname(df_alt);\n"
+        "\t\t\t\tif (res == -ENOENT)\n"
+        "\t\t\t\t\tres = filename_lookup(dfd, df_fn, lookup_flags, &path, NULL);\n"
+        "\t\t\t} else {\n"
+        "\t\t\t\tres = filename_lookup(dfd, df_fn, lookup_flags, &path, NULL);\n"
+        "\t\t\t}\n"
+        "\t\t\tputname(df_fn);\n"
+        "\t\t} else {\n"
+        "\t\t\tres = PTR_ERR(df_fn);\n"
+        "\t\t}\n"
+        "\t}"
+    )
+
+    if "df_should_filter_path_name(" not in facc_body:
+        matched_any = False
+        if susfs_anchor in facc_body:
+            if facc_body.count(susfs_anchor) != 1:
+                raise RuntimeError(f"[{rel}:do_faccessat_susfs] non-unique anchor")
+            facc_body = facc_body.replace(susfs_anchor, susfs_repl, 1)
+            hits.append("do_faccessat_susfs")
+            matched_any = True
+        if vanilla_anchor in facc_body:
+            if facc_body.count(vanilla_anchor) != 1:
+                raise RuntimeError(f"[{rel}:do_faccessat_vanilla] non-unique anchor")
+            facc_body = facc_body.replace(vanilla_anchor, vanilla_repl, 1)
+            hits.append("do_faccessat_vanilla")
+            matched_any = True
+        if not matched_any:
+            raise RuntimeError(f"[{rel}:do_faccessat] neither SUSFS nor vanilla anchor matched")
+        text = text[:s_idx] + facc_body + text[e_idx:]
+    else:
+        hits.append("do_faccessat_already_applied")
+
+    # 2) do_sys_openat2
+    text = replace_in_function(
+        text,
+        rel,
+        "do_sys_openat2_filter_redir",
+        "static long do_sys_openat2(int dfd, const char __user *filename,",
+        "long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)",
+        (
+            "\tstruct filename *tmp;\n\n"
+            "\tif (fd)\n"
+            "\t\treturn fd;\n\n"
+            "\ttmp = getname(filename);\n"
+            "\tif (IS_ERR(tmp))\n"
+            "\t\treturn PTR_ERR(tmp);\n\n"
+            "\tfd = get_unused_fd_flags(how->flags);\n"
+            "\tif (fd >= 0) {\n"
+            "\t\tstruct file *f = do_filp_open(dfd, tmp, &op);\n"
+            "\t\tif (IS_ERR(f)) {\n"
+            "\t\t\tput_unused_fd(fd);\n"
+            "\t\t\tfd = PTR_ERR(f);\n"
+            "\t\t} else {\n"
+            "\t\t\tfsnotify_open(f);\n"
+            "\t\t\tfd_install(fd, f);\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\tputname(tmp);"
+        ),
+        (
+            "\tstruct filename *tmp;\n"
+            "\tstruct filename *df_alt = NULL;\n\n"
+            "\tif (fd)\n"
+            "\t\treturn fd;\n\n"
+            "\ttmp = getname(filename);\n"
+            "\tif (IS_ERR(tmp))\n"
+            "\t\treturn PTR_ERR(tmp);\n\n"
+            "\tif (df_should_filter_path_name(tmp->name)) {\n"
+            "\t\tputname(tmp);\n"
+            "\t\treturn -ENOENT;\n"
+            "\t}\n"
+            "\tdf_alt = df_maybe_redirect_prop_name(tmp->name);\n\n"
+            "\tfd = get_unused_fd_flags(how->flags);\n"
+            "\tif (fd >= 0) {\n"
+            "\t\tstruct file *f = do_filp_open(dfd, df_alt ? df_alt : tmp, &op);\n"
+            "\t\tif (IS_ERR(f) && df_alt && PTR_ERR(f) == -ENOENT)\n"
+            "\t\t\tf = do_filp_open(dfd, tmp, &op);\n"
+            "\t\tif (IS_ERR(f)) {\n"
+            "\t\t\tput_unused_fd(fd);\n"
+            "\t\t\tfd = PTR_ERR(f);\n"
+            "\t\t} else {\n"
+            "\t\t\tfsnotify_open(f);\n"
+            "\t\t\tfd_install(fd, f);\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\tif (df_alt)\n"
+            "\t\tputname(df_alt);\n"
+            "\tputname(tmp);"
+        ),
+        "df_maybe_redirect_prop_name(tmp->name)",
+    )
+    hits.append("do_sys_openat2_filter_redir")
+    write_unix(p, text)
+    return hits
+
+
+def patch_fs_stat(root: Path) -> list[str]:
+    rel = "fs/stat.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/compat.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "vfs_statx_filter_redir",
+        "static int vfs_statx(int dfd, struct filename *filename, int flags,",
+        "int vfs_fstatat(int dfd, const char __user *filename,",
+        "retry:\n\terror = filename_lookup(dfd, filename, lookup_flags, &path, NULL);",
+        (
+            "retry:\n"
+            "\tif (!IS_ERR_OR_NULL(filename) && df_should_filter_path_name(filename->name))\n"
+            "\t\treturn -ENOENT;\n"
+            "\t{\n"
+            "\t\tstruct filename *df_alt = IS_ERR_OR_NULL(filename) ? NULL : df_maybe_redirect_prop_name(filename->name);\n"
+            "\t\tif (df_alt) {\n"
+            "\t\t\terror = filename_lookup(dfd, df_alt, lookup_flags, &path, NULL);\n"
+            "\t\t\tputname(df_alt);\n"
+            "\t\t\tif (error == -ENOENT)\n"
+            "\t\t\t\terror = filename_lookup(dfd, filename, lookup_flags, &path, NULL);\n"
+            "\t\t} else {\n"
+            "\t\t\terror = filename_lookup(dfd, filename, lookup_flags, &path, NULL);\n"
+            "\t\t}\n"
+            "\t}"
+        ),
+        "df_should_filter_path_name(filename->name)",
+    )
+    write_unix(p, text)
+    return ["include", "vfs_statx_filter_redir"]
+
+
+def patch_fs_statfs(root: Path) -> list[str]:
+    rel = "fs/statfs.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/statfs.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "statfs_by_dentry_align",
+        "static int statfs_by_dentry(struct dentry *dentry, struct kstatfs *buf)",
+        "int vfs_get_fsid(struct dentry *dentry, __kernel_fsid_t *fsid)",
+        "\tif (retval == 0 && buf->f_frsize == 0)\n\t\tbuf->f_frsize = buf->f_bsize;\n\treturn retval;",
+        (
+            "\tif (retval == 0 && buf->f_frsize == 0)\n"
+            "\t\tbuf->f_frsize = buf->f_bsize;\n"
+            "\tif (retval == 0)\n"
+            "\t\tdf_apply_statfs(dentry, buf);\n"
+            "\treturn retval;"
+        ),
+        "df_apply_statfs(dentry, buf)",
+    )
+    write_unix(p, text)
+    return ["include", "statfs_by_dentry_align"]
+
+
+def patch_kallsyms(root: Path) -> list[str]:
+    rel = "scripts/kallsyms.c"
+    p = root / rel
+    text = read_unix(p)
+    df_prefixes = [
+        "df_enabled_key",
+        "df_is_target_uid_current",
+        "df_parse_cpu_index_after",
+        "df_is_excess_cpu_path",
+        "df_apply_",
+        "df_proc_version_show",
+        "df_adjust_",
+        "df_fill_boot_id",
+        "df_has_blob_for_current",
+        "df_seq_",
+        "df_cpuinfo_",
+        "df_meminfo_proc_show",
+        "df_kernfs_",
+        "df_should_filter_path_name",
+        "df_maybe_redirect_prop_name",
+        "df_rewrite_prop_path_buf",
+        "df_reset_all_locked",
+        "df_handle_sys_reboot",
+        "df_mounts_",
+        "g_df_",
+        "g_uname_",
+        "g_proc_version",
+        "g_uptime_offset_sec",
+        "g_totalram_bytes",
+        "g_storage_",
+        "g_target_cpu_cores",
+        "g_boot_id",
+        "g_blobs",
+        "g_sysfs_",
+        "g_path_rule",
+        "g_prop_dir",
+        "g_hit_",
+    ]
+    extra_lines = "\n".join(f'\t\t"{sym}",' for sym in df_prefixes)
+    text = replace_exact_once(
+        text,
+        rel,
+        "kallsyms_ignore_df_prefixes",
+        '\t\t"__kcfi_typeid_",\t/* CFI type identifiers */\n\t\tNULL',
+        '\t\t"__kcfi_typeid_",\t/* CFI type identifiers */\n' + extra_lines + "\n\t\tNULL",
+        '"df_handle_sys_reboot"',
+    )
+    write_unix(p, text)
+    return ["kallsyms_ignore_df_prefixes"]
+
+
+def install_sources(src_root: Path, kernel_common: Path) -> list[str]:
+    hdr_src = src_root / "include" / "linux" / "df_kernel.h"
+    c_src = src_root / "fs" / "df_kernel.c"
+    if not hdr_src.is_file():
+        raise FileNotFoundError(f"missing header: {hdr_src}")
+    if not c_src.is_file():
+        raise FileNotFoundError(f"missing source: {c_src}")
+
+    hdr_dst = kernel_common / "include" / "linux" / "df_kernel.h"
+    c_dst = kernel_common / "fs" / "df_kernel.c"
+    write_unix(hdr_dst, read_unix(hdr_src))
+    write_unix(c_dst, read_unix(c_src))
+    return [str(hdr_dst), str(c_dst)]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Apply df_kernel patches to Linux 6.1 GKI tree")
+    ap.add_argument("kernel_common", help="Path to kernel common/ source root")
+    ap.add_argument(
+        "--src",
+        default=None,
+        help="Path to df_kernel source root containing include/linux/df_kernel.h and fs/df_kernel.c",
+    )
+    args = ap.parse_args()
+
+    kernel_common = Path(args.kernel_common).resolve()
+    src_root = Path(args.src).resolve() if args.src else Path(__file__).resolve().parent.parent
+
+    if not kernel_common.is_dir():
+        raise FileNotFoundError(f"kernel_common directory not found: {kernel_common}")
+
+    copied = install_sources(src_root, kernel_common)
+    print(f"[df_kernel] installed sources: {len(copied)} files")
+
+    patchers = [
+        ("fs/Makefile", patch_fs_makefile),
+        ("kernel/reboot.c", patch_kernel_reboot),
+        ("kernel/sys.c", patch_kernel_sys),
+        ("kernel/time/posix-timers.c", patch_posix_timers),
+        ("drivers/char/random.c", patch_random),
+        ("fs/proc/version.c", patch_proc_version),
+        ("fs/proc/cpuinfo.c", patch_proc_cpuinfo),
+        ("fs/proc/meminfo.c", patch_proc_meminfo),
+        ("fs/proc/uptime.c", patch_proc_uptime),
+        ("fs/proc/stat.c", patch_proc_stat),
+        ("fs/proc/base.c", patch_proc_base),
+        ("fs/proc/task_mmu.c", patch_proc_task_mmu),
+        ("fs/proc_namespace.c", patch_proc_namespace),
+        ("fs/kernfs/file.c", patch_kernfs_file),
+        ("fs/kernfs/dir.c", patch_kernfs_dir),
+        ("fs/open.c", patch_fs_open),
+        ("fs/stat.c", patch_fs_stat),
+        ("fs/statfs.c", patch_fs_statfs),
+        ("scripts/kallsyms.c", patch_kallsyms),
+    ]
+
+    total_anchors = 0
+    for rel, fn in patchers:
+        hits = fn(kernel_common)
+        total_anchors += len(hits)
+        print(f"  OK {rel:30s} -> {', '.join(hits)}")
+
+    print(f"[df_kernel] ALL {len(patchers)} files patched cleanly ({total_anchors} anchors hit).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

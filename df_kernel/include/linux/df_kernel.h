@@ -1,0 +1,169 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef _LINUX_DF_KERNEL_H
+#define _LINUX_DF_KERNEL_H
+
+#ifdef __KERNEL__
+#include <linux/types.h>
+#include <linux/jump_label.h>
+#else
+#include <stdint.h>
+typedef uint32_t __u32;
+typedef uint64_t __u64;
+typedef int64_t  __s64;
+typedef uint8_t  __u8;
+#endif
+
+/* Private root-only control channel via sys_reboot */
+#define DF_CTRL_MAGIC1           0xDF158001U
+#define DF_CTRL_MAGIC2           0x20261225U
+#define DF_KERNEL_API_VERSION    0x00010001U
+
+/* Commands */
+#define DF_CMD_PING              0x01U
+#define DF_CMD_RESET             0x02U
+#define DF_CMD_SET_ENABLE        0x03U
+#define DF_CMD_SET_UIDS          0x04U
+#define DF_CMD_SET_UNAME         0x05U
+#define DF_CMD_SET_TIME          0x06U
+#define DF_CMD_SET_MEM_STORAGE   0x07U
+#define DF_CMD_SET_BOOT_ID       0x08U
+#define DF_CMD_SET_PROC_BLOB     0x09U
+#define DF_CMD_CLEAR_SYSFS       0x0AU
+#define DF_CMD_ADD_SYSFS_KV      0x0BU
+#define DF_CMD_CLEAR_PATH_RULES  0x0CU
+#define DF_CMD_ADD_PATH_RULE     0x0DU
+#define DF_CMD_SET_PROP_DIR      0x0EU
+#define DF_CMD_GET_STATS         0x0FU
+
+/* Limits */
+#define DF_MAX_UIDS              256U
+#define DF_MAX_BLOB_SLOTS        5U
+#define DF_MAX_BLOB_SIZE         (256U * 1024U)
+#define DF_MAX_SYSFS_ENTRIES     512U
+#define DF_MAX_SYSFS_PATH        192U
+#define DF_MAX_SYSFS_VAL         256U
+#define DF_MAX_PATH_RULES        64U
+#define DF_MAX_PATH_RULE_LEN     160U
+#define DF_MAX_PROP_DIR_LEN      128U
+
+/* Proc blob slot IDs */
+#define DF_BLOB_CPUINFO          0U
+#define DF_BLOB_MEMINFO          1U
+#define DF_BLOB_MOUNTS           2U
+#define DF_BLOB_MOUNTINFO        3U
+#define DF_BLOB_MOUNTSTATS       4U
+
+struct df_cmd_uids {
+	__u32 count;
+	__u32 flags; /* reserved, 0 = strict whitelist */
+	__u32 uids[DF_MAX_UIDS];
+};
+
+struct df_cmd_uname {
+	char release[65];
+	char version[65];
+	char proc_version[512];
+};
+
+struct df_cmd_time {
+	__s64 uptime_offset_sec;
+};
+
+struct df_cmd_mem_storage {
+	__u64 totalram_bytes;
+	__u64 storage_total_bytes;
+	__u64 storage_avail_bytes;
+	__u32 target_cpu_cores;
+	__u32 reserved;
+};
+
+struct df_cmd_boot_id {
+	__u8  valid;
+	__u8  pad[3];
+	__u8  uuid[16];
+};
+
+struct df_cmd_blob {
+	__u32 slot;
+	__u32 len;
+	__u64 user_ptr; /* const char __user * */
+};
+
+struct df_cmd_sysfs_kv {
+	char path[DF_MAX_SYSFS_PATH]; /* with or without leading "/sys" */
+	char val[DF_MAX_SYSFS_VAL];
+};
+
+struct df_cmd_path_rule {
+	char prefix[DF_MAX_PATH_RULE_LEN];
+};
+
+struct df_cmd_prop_dir {
+	char dir[DF_MAX_PROP_DIR_LEN]; /* e.g. "/dev/__df_props", "" disables */
+};
+
+struct df_cmd_stats {
+	__u32 api_version;
+	__u32 enabled;
+	__u32 uid_count;
+	__u32 sysfs_count;
+	__u32 rule_count;
+	__u32 target_cpu_cores;
+	__u64 hit_uname;
+	__u64 hit_proc;
+	__u64 hit_sysfs;
+	__u64 hit_statfs;
+	__u64 hit_prop_redir;
+	__u64 hit_filter;
+};
+
+#ifdef __KERNEL__
+
+struct seq_file;
+struct new_utsname;
+struct sysinfo;
+struct kstatfs;
+struct dentry;
+struct timespec64;
+struct kernfs_node;
+struct filename;
+struct file;
+struct path;
+
+extern struct static_key_false df_enabled_key;
+
+bool df_is_target_uid_current(void);
+int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *arg);
+
+/* uname / /proc/version */
+void df_apply_uname(struct new_utsname *tmp);
+bool df_proc_version_show(struct seq_file *m);
+
+/* time / uptime / btime / boottime */
+void df_adjust_uptime(struct timespec64 *uptime, struct timespec64 *idle);
+void df_adjust_boottime_ts64(struct timespec64 *tp);
+u64  df_adjust_btime_sec(u64 btime_sec);
+
+/* sysinfo / statfs / boot_id */
+void df_apply_sysinfo(struct sysinfo *info);
+void df_apply_statfs(struct dentry *dentry, struct kstatfs *buf);
+bool df_fill_boot_id(u8 out_uuid[16]);
+
+/* /proc blobs (cpuinfo / meminfo / mounts / mountinfo / mountstats) */
+bool df_has_blob_for_current(u32 slot);
+int  df_seq_write_blob(struct seq_file *m, u32 slot);
+int  df_cpuinfo_proc_show(struct seq_file *m, void *v);
+bool df_meminfo_proc_show(struct seq_file *m);
+
+/* /sys (kernfs) KV & filtering */
+bool df_kernfs_seq_show(struct seq_file *sf, struct kernfs_node *kn);
+bool df_kernfs_should_filter_child(struct kernfs_node *parent, struct kernfs_node *child);
+
+/* path filtering & /dev/__properties__ per-UID redirection */
+bool df_should_filter_path_name(const char *path_str);
+struct filename *df_maybe_redirect_prop_name(const char *orig_name);
+bool df_rewrite_prop_path_buf(const char *in_path, char *out_buf, size_t out_sz);
+bool df_seq_file_path_prop(struct seq_file *m, struct file *file);
+
+#endif /* __KERNEL__ */
+#endif /* _LINUX_DF_KERNEL_H */
