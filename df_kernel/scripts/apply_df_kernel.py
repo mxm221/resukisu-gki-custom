@@ -209,6 +209,55 @@ def patch_random(root: Path) -> list[str]:
     return ["include", "proc_do_uuid_boot_id"]
 
 
+def patch_proc_cmdline(root: Path) -> list[str]:
+    rel = "fs/proc/cmdline.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/seq_file.h>", "#include <linux/df_kernel.h>")
+    text = replace_exact_once(
+        text,
+        rel,
+        "cmdline_proc_show",
+        (
+            "static int cmdline_proc_show(struct seq_file *m, void *v)\n"
+            "{\n"
+            "\tseq_puts(m, saved_command_line);"
+        ),
+        (
+            "static int cmdline_proc_show(struct seq_file *m, void *v)\n"
+            "{\n"
+            "\tif (df_proc_cmdline_show(m))\n"
+            "\t\treturn 0;\n"
+            "\tseq_puts(m, saved_command_line);"
+        ),
+        "df_proc_cmdline_show(m)",
+    )
+    write_unix(p, text)
+    return ["include", "cmdline_proc_show"]
+
+
+def patch_proc_bootconfig(root: Path) -> list[str]:
+    rel = "fs/proc/bootconfig.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/seq_file.h>", "#include <linux/df_kernel.h>")
+    text = replace_exact_once(
+        text,
+        rel,
+        "boot_config_proc_show",
+        "static int boot_config_proc_show(struct seq_file *m, void *v)\n{",
+        (
+            "static int boot_config_proc_show(struct seq_file *m, void *v)\n"
+            "{\n"
+            "\tif (df_proc_bootconfig_show(m))\n"
+            "\t\treturn 0;"
+        ),
+        "df_proc_bootconfig_show(m)",
+    )
+    write_unix(p, text)
+    return ["include", "boot_config_proc_show"]
+
+
 def patch_proc_version(root: Path) -> list[str]:
     rel = "fs/proc/version.c"
     p = root / rel
@@ -914,6 +963,9 @@ def patch_kallsyms(root: Path) -> list[str]:
         "df_is_excess_cpu_path",
         "df_apply_",
         "df_proc_version_show",
+        "df_proc_cmdline_show",
+        "df_proc_bootconfig_show",
+        "df_proc_text_blob_show",
         "df_adjust_",
         "df_fill_boot_id",
         "df_has_blob_for_current",
@@ -939,6 +991,7 @@ def patch_kallsyms(root: Path) -> list[str]:
         "g_sysfs_",
         "g_path_rule",
         "g_prop_dir",
+        "g_file_redir",
         "g_hit_",
     ]
     extra_lines = "\n".join(f'\t\t"{sym}",' for sym in df_prefixes)
@@ -994,6 +1047,8 @@ def main() -> int:
         ("kernel/sys.c", patch_kernel_sys),
         ("kernel/time/posix-timers.c", patch_posix_timers),
         ("drivers/char/random.c", patch_random),
+        ("fs/proc/cmdline.c", patch_proc_cmdline),
+        ("fs/proc/bootconfig.c", patch_proc_bootconfig),
         ("fs/proc/version.c", patch_proc_version),
         ("fs/proc/cpuinfo.c", patch_proc_cpuinfo),
         ("fs/proc/meminfo.c", patch_proc_meminfo),

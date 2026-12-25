@@ -7,16 +7,20 @@
 #include <linux/jump_label.h>
 #else
 #include <stdint.h>
+#ifdef __linux__
+#include <linux/types.h>
+#else
 typedef uint32_t __u32;
 typedef uint64_t __u64;
 typedef int64_t  __s64;
 typedef uint8_t  __u8;
 #endif
+#endif
 
 /* Private root-only control channel via sys_reboot */
 #define DF_CTRL_MAGIC1           0xDF158001U
 #define DF_CTRL_MAGIC2           0x20261225U
-#define DF_KERNEL_API_VERSION    0x00010001U
+#define DF_KERNEL_API_VERSION    0x00010002U
 
 /* Commands */
 #define DF_CMD_PING              0x01U
@@ -34,10 +38,15 @@ typedef uint8_t  __u8;
 #define DF_CMD_ADD_PATH_RULE     0x0DU
 #define DF_CMD_SET_PROP_DIR      0x0EU
 #define DF_CMD_GET_STATS         0x0FU
+#define DF_CMD_CLEAR_FILE_REDIR  0x10U
+#define DF_CMD_ADD_FILE_REDIR    0x11U
+#define DF_CMD_ADD_SCOPE_PID     0x12U
+#define DF_CMD_CLEAR_SCOPE_PIDS  0x13U
 
 /* Limits */
 #define DF_MAX_UIDS              256U
-#define DF_MAX_BLOB_SLOTS        5U
+#define DF_MAX_SCOPE_PIDS        64U
+#define DF_MAX_BLOB_SLOTS        7U
 #define DF_MAX_BLOB_SIZE         (256U * 1024U)
 #define DF_MAX_SYSFS_ENTRIES     512U
 #define DF_MAX_SYSFS_PATH        192U
@@ -45,6 +54,9 @@ typedef uint8_t  __u8;
 #define DF_MAX_PATH_RULES        64U
 #define DF_MAX_PATH_RULE_LEN     160U
 #define DF_MAX_PROP_DIR_LEN      128U
+#define DF_MAX_FILE_REDIRS       128U
+#define DF_MAX_REDIR_SRC_LEN     160U
+#define DF_MAX_REDIR_DST_LEN     192U
 
 /* Proc blob slot IDs */
 #define DF_BLOB_CPUINFO          0U
@@ -52,6 +64,8 @@ typedef uint8_t  __u8;
 #define DF_BLOB_MOUNTS           2U
 #define DF_BLOB_MOUNTINFO        3U
 #define DF_BLOB_MOUNTSTATS       4U
+#define DF_BLOB_CMDLINE          5U
+#define DF_BLOB_BOOTCONFIG       6U
 
 struct df_cmd_uids {
 	__u32 count;
@@ -102,6 +116,16 @@ struct df_cmd_prop_dir {
 	char dir[DF_MAX_PROP_DIR_LEN]; /* e.g. "/dev/__df_props", "" disables */
 };
 
+struct df_cmd_file_redir {
+	char src[DF_MAX_REDIR_SRC_LEN]; /* exact file or directory prefix */
+	char dst[DF_MAX_REDIR_DST_LEN]; /* target path under /dev/__df_props/_vf */
+};
+
+struct df_cmd_scope_pid {
+	__u32 tgid;
+	__u32 uid;
+};
+
 struct df_cmd_stats {
 	__u32 api_version;
 	__u32 enabled;
@@ -149,11 +173,13 @@ void df_apply_sysinfo(struct sysinfo *info);
 void df_apply_statfs(struct dentry *dentry, struct kstatfs *buf);
 bool df_fill_boot_id(u8 out_uuid[16]);
 
-/* /proc blobs (cpuinfo / meminfo / mounts / mountinfo / mountstats) */
+/* /proc blobs (cpuinfo / meminfo / mounts / mountinfo / mountstats / cmdline / bootconfig) */
 bool df_has_blob_for_current(u32 slot);
 int  df_seq_write_blob(struct seq_file *m, u32 slot);
 int  df_cpuinfo_proc_show(struct seq_file *m, void *v);
 bool df_meminfo_proc_show(struct seq_file *m);
+bool df_proc_cmdline_show(struct seq_file *m);
+bool df_proc_bootconfig_show(struct seq_file *m);
 
 /* /sys (kernfs) KV & filtering */
 bool df_kernfs_seq_show(struct seq_file *sf, struct kernfs_node *kn);

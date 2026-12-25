@@ -20,6 +20,7 @@
 #include <linux/path.h>
 #include <linux/rcupdate.h>
 #include <linux/rwsem.h>
+#include <linux/sched.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/statfs.h>
@@ -55,6 +56,17 @@ struct df_uid_table {
 	u32 uids[DF_MAX_UIDS];
 };
 
+struct df_pid_entry {
+	u32 tgid;
+	u32 uid;
+};
+
+struct df_pid_table {
+	struct rcu_head rcu;
+	u32 count;
+	struct df_pid_entry entries[DF_MAX_SCOPE_PIDS];
+};
+
 struct df_blob_slot {
 	char *data;
 	u32 len;
@@ -67,7 +79,15 @@ struct df_sysfs_entry {
 	u16 val_len;
 };
 
+struct df_file_redir_entry {
+	char src[DF_MAX_REDIR_SRC_LEN];
+	char dst[DF_MAX_REDIR_DST_LEN];
+	u16 src_len;
+	u16 dst_len;
+};
+
 static struct df_uid_table __rcu *g_df_uids;
+static struct df_pid_table __rcu *g_df_pids;
 static DECLARE_RWSEM(g_df_sem);
 
 /* Profile state protected by g_df_sem */
@@ -96,6 +116,9 @@ static u32 g_path_rule_count;
 static char g_prop_dir[DF_MAX_PROP_DIR_LEN];
 static u16 g_prop_dir_len;
 
+static struct df_file_redir_entry *g_file_redirs;
+static u32 g_file_redir_count;
+
 /* Telemetry counters */
 static atomic64_t g_hit_uname = ATOMIC64_INIT(0);
 static atomic64_t g_hit_proc = ATOMIC64_INIT(0);
@@ -108,7 +131,8 @@ bool df_is_target_uid_current(void)
 {
 	uid_t uid;
 	struct df_uid_table *tbl;
-	u32 i;
+	struct df_pid_table *ptbl;
+	u32 i, tgid;
 	bool found = false;
 
 	if (!static_branch_unlikely(&df_enabled_key))
@@ -126,6 +150,19 @@ bool df_is_target_uid_current(void)
 			if (tbl->uids[i] == uid) {
 				found = true;
 				break;
+			}
+		}
+	}
+	if (!found && uid >= 99000U) {
+		ptbl = rcu_dereference(g_df_pids);
+		if (ptbl) {
+			tgid = (u32)task_tgid_nr(current);
+			for (i = 0; i < ptbl->count; i++) {
+				if (ptbl->entries[i].tgid == tgid &&
+				    ptbl->entries[i].uid == uid) {
+					found = true;
+					break;
+				}
 			}
 		}
 	}
@@ -394,6 +431,36 @@ bool df_meminfo_proc_show(struct seq_file *m)
 	return handled;
 }
 
+static bool df_proc_text_blob_show(struct seq_file *m, u32 slot)
+{
+	bool handled = false;
+
+	if (!m || slot >= DF_MAX_BLOB_SLOTS || !df_is_target_uid_current())
+		return false;
+
+	down_read(&g_df_sem);
+	if (g_blobs[slot].data && g_blobs[slot].len > 0) {
+		seq_write(m, g_blobs[slot].data, g_blobs[slot].len);
+		if (g_blobs[slot].data[g_blobs[slot].len - 1] != '\n')
+			seq_putc(m, '\n');
+		handled = true;
+	}
+	up_read(&g_df_sem);
+	if (handled)
+		atomic64_inc(&g_hit_proc);
+	return handled;
+}
+
+bool df_proc_cmdline_show(struct seq_file *m)
+{
+	return df_proc_text_blob_show(m, DF_BLOB_CMDLINE);
+}
+
+bool df_proc_bootconfig_show(struct seq_file *m)
+{
+	return df_proc_text_blob_show(m, DF_BLOB_BOOTCONFIG);
+}
+
 /* ==================== kernfs (sysfs) read-layer ==================== */
 
 bool df_kernfs_seq_show(struct seq_file *sf, struct kernfs_node *kn)
@@ -508,29 +575,70 @@ struct filename *df_maybe_redirect_prop_name(const char *orig_name)
 {
 	char alt[512];
 	const char *rest;
-	size_t rest_len;
+	size_t orig_len, rest_len;
 	struct filename *fn = NULL;
+	u32 i;
 
-	if (!orig_name || !df_is_target_uid_current())
+	if (!orig_name || orig_name[0] != '/' || !df_is_target_uid_current())
 		return NULL;
 
-	if (strncmp(orig_name, DF_PROP_ORIG_PREFIX, DF_PROP_ORIG_LEN) != 0)
+	if (strncmp(orig_name, DF_PROP_ORIG_PREFIX, DF_PROP_ORIG_LEN) == 0) {
+		rest = orig_name + DF_PROP_ORIG_LEN;
+		if (!*rest || strstr(rest, ".."))
+			return NULL;
+		rest_len = strlen(rest);
+
+		down_read(&g_df_sem);
+		if (g_prop_dir_len > 0 &&
+		    (size_t)g_prop_dir_len + 1 + rest_len + 1 < sizeof(alt)) {
+			memcpy(alt, g_prop_dir, g_prop_dir_len);
+			alt[g_prop_dir_len] = '/';
+			memcpy(alt + g_prop_dir_len + 1, rest, rest_len + 1);
+			fn = getname_kernel(alt);
+			if (IS_ERR(fn))
+				fn = NULL;
+		}
+		up_read(&g_df_sem);
+
+		if (fn)
+			atomic64_inc(&g_hit_prop_redir);
+		return fn;
+	}
+
+	if (!READ_ONCE(g_file_redir_count) || strstr(orig_name, ".."))
 		return NULL;
 
-	rest = orig_name + DF_PROP_ORIG_LEN;
-	if (!*rest || strstr(rest, ".."))
-		return NULL;
-	rest_len = strlen(rest);
-
+	orig_len = strlen(orig_name);
 	down_read(&g_df_sem);
-	if (g_prop_dir_len > 0 &&
-	    (size_t)g_prop_dir_len + 1 + rest_len + 1 < sizeof(alt)) {
-		memcpy(alt, g_prop_dir, g_prop_dir_len);
-		alt[g_prop_dir_len] = '/';
-		memcpy(alt + g_prop_dir_len + 1, rest, rest_len + 1);
-		fn = getname_kernel(alt);
-		if (IS_ERR(fn))
-			fn = NULL;
+	if (g_file_redirs && g_file_redir_count > 0) {
+		for (i = 0; i < g_file_redir_count; i++) {
+			u16 slen = g_file_redirs[i].src_len;
+			u16 dlen = g_file_redirs[i].dst_len;
+
+			if (orig_len == slen &&
+			    memcmp(orig_name, g_file_redirs[i].src, slen) == 0) {
+				if ((size_t)dlen + 1 < sizeof(alt)) {
+					memcpy(alt, g_file_redirs[i].dst, dlen + 1);
+					fn = getname_kernel(alt);
+					if (IS_ERR(fn))
+						fn = NULL;
+				}
+				break;
+			}
+			if (orig_len > slen && orig_name[slen] == '/' &&
+			    memcmp(orig_name, g_file_redirs[i].src, slen) == 0) {
+				rest = orig_name + slen;
+				rest_len = orig_len - slen;
+				if ((size_t)dlen + rest_len + 1 < sizeof(alt)) {
+					memcpy(alt, g_file_redirs[i].dst, dlen);
+					memcpy(alt + dlen, rest, rest_len + 1);
+					fn = getname_kernel(alt);
+					if (IS_ERR(fn))
+						fn = NULL;
+				}
+				break;
+			}
+		}
 	}
 	up_read(&g_df_sem);
 
@@ -542,13 +650,41 @@ struct filename *df_maybe_redirect_prop_name(const char *orig_name)
 bool df_rewrite_prop_path_buf(const char *in_path, char *out_buf, size_t out_sz)
 {
 	bool rewritten = false;
+	size_t in_len;
+	u32 i;
 
 	if (!in_path || !out_buf || out_sz < DF_PROP_ORIG_LEN + 2 ||
 	    !df_is_target_uid_current())
 		return false;
 
+	in_len = strlen(in_path);
 	down_read(&g_df_sem);
-	if (g_prop_dir_len > 0 &&
+	if (g_file_redirs && g_file_redir_count > 0) {
+		for (i = 0; i < g_file_redir_count; i++) {
+			u16 dlen = g_file_redirs[i].dst_len;
+			u16 slen = g_file_redirs[i].src_len;
+
+			if (in_len == dlen &&
+			    memcmp(in_path, g_file_redirs[i].dst, dlen) == 0) {
+				if ((size_t)slen + 1 <= out_sz) {
+					memcpy(out_buf, g_file_redirs[i].src, slen + 1);
+					rewritten = true;
+				}
+				break;
+			}
+			if (in_len > dlen && in_path[dlen] == '/' &&
+			    memcmp(in_path, g_file_redirs[i].dst, dlen) == 0) {
+				size_t rlen = in_len - dlen;
+				if ((size_t)slen + rlen + 1 <= out_sz) {
+					memcpy(out_buf, g_file_redirs[i].src, slen);
+					memcpy(out_buf + slen, in_path + dlen, rlen + 1);
+					rewritten = true;
+				}
+				break;
+			}
+		}
+	}
+	if (!rewritten && g_prop_dir_len > 0 &&
 	    strncmp(in_path, g_prop_dir, g_prop_dir_len) == 0 &&
 	    in_path[g_prop_dir_len] == '/') {
 		const char *rest = in_path + g_prop_dir_len + 1;
@@ -573,7 +709,7 @@ bool df_seq_file_path_prop(struct seq_file *m, struct file *file)
 	if (!m || !file || !df_is_target_uid_current())
 		return false;
 
-	if (!READ_ONCE(g_prop_dir_len))
+	if (!READ_ONCE(g_prop_dir_len) && !READ_ONCE(g_file_redir_count))
 		return false;
 
 	tmp = kmalloc(PATH_MAX, GFP_KERNEL);
@@ -594,12 +730,18 @@ bool df_seq_file_path_prop(struct seq_file *m, struct file *file)
 static void df_reset_all_locked(void)
 {
 	struct df_uid_table *old_tbl;
+	struct df_pid_table *old_ptbl;
 	u32 i;
 
 	old_tbl = rcu_dereference_protected(g_df_uids, lockdep_is_held(&g_df_sem));
 	rcu_assign_pointer(g_df_uids, NULL);
 	if (old_tbl)
 		kfree_rcu(old_tbl, rcu);
+
+	old_ptbl = rcu_dereference_protected(g_df_pids, lockdep_is_held(&g_df_sem));
+	rcu_assign_pointer(g_df_pids, NULL);
+	if (old_ptbl)
+		kfree_rcu(old_ptbl, rcu);
 
 	g_uname_release[0] = '\0';
 	g_uname_version[0] = '\0';
@@ -622,6 +764,7 @@ static void df_reset_all_locked(void)
 
 	g_sysfs_count = 0;
 	g_path_rule_count = 0;
+	WRITE_ONCE(g_file_redir_count, 0);
 	g_prop_dir[0] = '\0';
 	WRITE_ONCE(g_prop_dir_len, 0);
 
@@ -930,6 +1073,127 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 
 		if (!arg || copy_to_user(arg, &st, sizeof(st)))
 			return -EFAULT;
+		return 0;
+	}
+
+	case DF_CMD_CLEAR_FILE_REDIR:
+		down_write(&g_df_sem);
+		WRITE_ONCE(g_file_redir_count, 0);
+		up_write(&g_df_sem);
+		return 0;
+
+	case DF_CMD_ADD_FILE_REDIR: {
+		struct df_cmd_file_redir *req;
+		size_t slen, dlen;
+		u32 i;
+
+		req = kmalloc(sizeof(*req), GFP_KERNEL);
+		if (!req)
+			return -ENOMEM;
+		if (!arg || copy_from_user(req, arg, sizeof(*req))) {
+			kfree(req);
+			return -EFAULT;
+		}
+		req->src[DF_MAX_REDIR_SRC_LEN - 1] = '\0';
+		req->dst[DF_MAX_REDIR_DST_LEN - 1] = '\0';
+		slen = strlen(req->src);
+		dlen = strlen(req->dst);
+		while (slen > 1 && req->src[slen - 1] == '/')
+			req->src[--slen] = '\0';
+		while (dlen > 1 && req->dst[dlen - 1] == '/')
+			req->dst[--dlen] = '\0';
+		if (slen == 0 || dlen == 0 || req->src[0] != '/' || req->dst[0] != '/') {
+			kfree(req);
+			return -EINVAL;
+		}
+
+		down_write(&g_df_sem);
+		if (!g_file_redirs) {
+			g_file_redirs = vzalloc(sizeof(*g_file_redirs) * DF_MAX_FILE_REDIRS);
+			if (!g_file_redirs) {
+				up_write(&g_df_sem);
+				kfree(req);
+				return -ENOMEM;
+			}
+		}
+		for (i = 0; i < g_file_redir_count; i++) {
+			if (g_file_redirs[i].src_len == (u16)slen &&
+			    memcmp(g_file_redirs[i].src, req->src, slen) == 0) {
+				memcpy(g_file_redirs[i].dst, req->dst, dlen + 1);
+				g_file_redirs[i].dst_len = (u16)dlen;
+				up_write(&g_df_sem);
+				kfree(req);
+				return 0;
+			}
+		}
+		if (g_file_redir_count >= DF_MAX_FILE_REDIRS) {
+			up_write(&g_df_sem);
+			kfree(req);
+			return -ENOSPC;
+		}
+		memcpy(g_file_redirs[g_file_redir_count].src, req->src, slen + 1);
+		g_file_redirs[g_file_redir_count].src_len = (u16)slen;
+		memcpy(g_file_redirs[g_file_redir_count].dst, req->dst, dlen + 1);
+		g_file_redirs[g_file_redir_count].dst_len = (u16)dlen;
+		WRITE_ONCE(g_file_redir_count, g_file_redir_count + 1);
+		up_write(&g_df_sem);
+		kfree(req);
+		return 0;
+	}
+
+	case DF_CMD_CLEAR_SCOPE_PIDS: {
+		struct df_pid_table *otbl;
+		down_write(&g_df_sem);
+		otbl = rcu_dereference_protected(g_df_pids, lockdep_is_held(&g_df_sem));
+		rcu_assign_pointer(g_df_pids, NULL);
+		up_write(&g_df_sem);
+		if (otbl)
+			kfree_rcu(otbl, rcu);
+		return 0;
+	}
+
+	case DF_CMD_ADD_SCOPE_PID: {
+		struct df_cmd_scope_pid req;
+		struct df_pid_table *ntbl, *otbl;
+		u32 i, cnt = 0;
+		bool exists = false;
+
+		if (!arg || copy_from_user(&req, arg, sizeof(req)))
+			return -EFAULT;
+		if (req.tgid == 0 || req.uid < 99000U)
+			return -EINVAL;
+
+		ntbl = kzalloc(sizeof(*ntbl), GFP_KERNEL);
+		if (!ntbl)
+			return -ENOMEM;
+
+		down_write(&g_df_sem);
+		otbl = rcu_dereference_protected(g_df_pids, lockdep_is_held(&g_df_sem));
+		if (otbl) {
+			for (i = 0; i < otbl->count; i++) {
+				if (otbl->entries[i].tgid == req.tgid &&
+				    otbl->entries[i].uid == req.uid) {
+					exists = true;
+				}
+				if (cnt < DF_MAX_SCOPE_PIDS)
+					ntbl->entries[cnt++] = otbl->entries[i];
+			}
+		}
+		if (!exists) {
+			if (cnt >= DF_MAX_SCOPE_PIDS) {
+				memmove(&ntbl->entries[0], &ntbl->entries[1],
+					sizeof(ntbl->entries[0]) * (DF_MAX_SCOPE_PIDS - 1));
+				cnt = DF_MAX_SCOPE_PIDS - 1;
+			}
+			ntbl->entries[cnt].tgid = req.tgid;
+			ntbl->entries[cnt].uid = req.uid;
+			cnt++;
+		}
+		ntbl->count = cnt;
+		rcu_assign_pointer(g_df_pids, ntbl);
+		up_write(&g_df_sem);
+		if (otbl)
+			kfree_rcu(otbl, rcu);
 		return 0;
 	}
 
