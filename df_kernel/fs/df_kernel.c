@@ -23,6 +23,7 @@
 #include <linux/sched.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/stat.h>
 #include <linux/statfs.h>
 #include <linux/string.h>
 #include <linux/sysinfo.h>
@@ -43,6 +44,15 @@
 #endif
 #ifndef SDCARDFS_SUPER_MAGIC
 #define SDCARDFS_SUPER_MAGIC	0x5dca2df5
+#endif
+#ifndef EROFS_SUPER_MAGIC_V1
+#define EROFS_SUPER_MAGIC_V1	0xE0F5E1E2
+#endif
+#ifndef SQUASHFS_MAGIC
+#define SQUASHFS_MAGIC		0x73717368
+#endif
+#ifndef OVERLAYFS_SUPER_MAGIC
+#define OVERLAYFS_SUPER_MAGIC	0x794c7630
 #endif
 
 #define DF_PROP_ORIG_PREFIX	"/dev/__properties__/"
@@ -93,13 +103,26 @@ static DECLARE_RWSEM(g_df_sem);
 /* Profile state protected by g_df_sem */
 static char g_uname_release[65];
 static char g_uname_version[65];
+static char g_uname_domainname[65];
 static char g_proc_version[512];
 
 static s64 g_uptime_offset_sec;
 static u64 g_totalram_bytes;
 static u64 g_storage_total_bytes;
 static u64 g_storage_avail_bytes;
+static u64 g_storage_reserve_bytes;
 static u32 g_target_cpu_cores;
+
+/* Lockless anti-homogenization, netdev hiding & dynamic battery state */
+static u32 g_anti_homo_enabled;
+static u32 g_anti_homo_ino_salt;
+static u32 g_anti_homo_time_reduce_sec;
+static u32 g_anti_homo_time_nsec_salt;
+static u32 g_net_hide_enabled;
+static u32 g_battery_enabled;
+static u32 g_battery_seed;
+static u64 g_battery_full_uah;
+static u64 g_battery_design_uah;
 
 static bool g_boot_id_valid;
 static u8 g_boot_id[16];
@@ -126,6 +149,9 @@ static atomic64_t g_hit_sysfs = ATOMIC64_INIT(0);
 static atomic64_t g_hit_statfs = ATOMIC64_INIT(0);
 static atomic64_t g_hit_prop_redir = ATOMIC64_INIT(0);
 static atomic64_t g_hit_filter = ATOMIC64_INIT(0);
+static atomic64_t g_hit_net_hide = ATOMIC64_INIT(0);
+static atomic64_t g_hit_stat = ATOMIC64_INIT(0);
+static atomic64_t g_hit_battery = ATOMIC64_INIT(0);
 
 bool df_is_target_uid_current(void)
 {
@@ -220,6 +246,8 @@ void df_apply_uname(struct new_utsname *tmp)
 		strscpy(tmp->release, g_uname_release, sizeof(tmp->release));
 	if (g_uname_version[0])
 		strscpy(tmp->version, g_uname_version, sizeof(tmp->version));
+	if (g_uname_domainname[0])
+		strscpy(tmp->domainname, g_uname_domainname, sizeof(tmp->domainname));
 	up_read(&g_df_sem);
 	atomic64_inc(&g_hit_uname);
 }
@@ -329,7 +357,7 @@ void df_apply_sysinfo(struct sysinfo *info)
 
 void df_apply_statfs(struct dentry *dentry, struct kstatfs *buf)
 {
-	u64 total_b, avail_b, bsize;
+	u64 total_b, avail_b, reserve_b, bsize;
 	long magic;
 
 	if (!dentry || !buf || !df_is_target_uid_current())
@@ -337,6 +365,7 @@ void df_apply_statfs(struct dentry *dentry, struct kstatfs *buf)
 
 	total_b = READ_ONCE(g_storage_total_bytes);
 	avail_b = READ_ONCE(g_storage_avail_bytes);
+	reserve_b = READ_ONCE(g_storage_reserve_bytes);
 	if (!total_b && !avail_b)
 		return;
 
@@ -346,18 +375,24 @@ void df_apply_statfs(struct dentry *dentry, struct kstatfs *buf)
 		return;
 
 	bsize = buf->f_bsize ? (u64)buf->f_bsize : 4096ULL;
-	/* Only scale large user-data partitions (>= 16 GiB) */
-	if (buf->f_blocks < div64_u64(16ULL << 30, bsize))
+	/* Only scale large user-data partitions (>= 8 GiB) */
+	if (buf->f_blocks < div64_u64(8ULL << 30, bsize))
 		return;
 
 	if (total_b > 0)
 		buf->f_blocks = div64_u64(total_b, bsize);
 	if (avail_b > 0) {
 		u64 ab = div64_u64(avail_b, bsize);
+		u64 rb = reserve_b ? div64_u64(reserve_b, bsize) : 0ULL;
+		u64 fb;
+
 		if (ab > buf->f_blocks)
 			ab = buf->f_blocks / 2ULL;
+		fb = ab + rb;
+		if (fb > buf->f_blocks)
+			fb = buf->f_blocks;
 		buf->f_bavail = ab;
-		buf->f_bfree = ab;
+		buf->f_bfree = fb;
 	}
 	atomic64_inc(&g_hit_statfs);
 }
@@ -431,6 +466,272 @@ bool df_meminfo_proc_show(struct seq_file *m)
 	return handled;
 }
 
+void df_scale_meminfo_values(struct sysinfo *i, long *available, long *cached)
+{
+	u64 target_ram, old_total, new_total;
+
+	if (!i || !df_is_target_uid_current())
+		return;
+
+	target_ram = READ_ONCE(g_totalram_bytes);
+	if (!target_ram || !i->totalram)
+		return;
+
+	old_total = (u64)i->totalram;
+	new_total = target_ram >> PAGE_SHIFT;
+	if (!new_total)
+		return;
+
+	i->freeram = (unsigned long)div64_u64((u64)i->freeram * new_total, old_total);
+	if (i->freeram > new_total)
+		i->freeram = (unsigned long)(new_total / 3ULL);
+	i->bufferram = (unsigned long)div64_u64((u64)i->bufferram * new_total, old_total);
+	i->sharedram = (unsigned long)div64_u64((u64)i->sharedram * new_total, old_total);
+	if (available && *available > 0) {
+		u64 nav = div64_u64((u64)(*available) * new_total, old_total);
+		if (nav > new_total)
+			nav = new_total;
+		if (nav < i->freeram)
+			nav = i->freeram;
+		*available = (long)nav;
+	}
+	if (cached && *cached > 0) {
+		u64 nc = div64_u64((u64)(*cached) * new_total, old_total);
+		if (nc > new_total)
+			nc = new_total / 2ULL;
+		*cached = (long)nc;
+	}
+	i->totalram = (unsigned long)new_total;
+	atomic64_inc(&g_hit_proc);
+}
+
+/* ==================== Ring-0 VPN netdev hiding & anti-homogenization ==================== */
+
+bool df_is_hidden_netdev_name(const char *name)
+{
+	if (!name || !name[0])
+		return false;
+	if (strncmp(name, "tun", 3) == 0 && name[3] >= '0' && name[3] <= '9')
+		return true;
+	if (strncmp(name, "tap", 3) == 0 ||
+	    strncmp(name, "ppp", 3) == 0 ||
+	    strncmp(name, "wg", 2) == 0 ||
+	    strncmp(name, "utun", 4) == 0 ||
+	    strncmp(name, "ipsec", 5) == 0 ||
+	    strncmp(name, "pptp", 4) == 0 ||
+	    strncmp(name, "l2tp", 4) == 0 ||
+	    strncmp(name, "wireguard", 9) == 0)
+		return true;
+	return false;
+}
+
+bool df_should_hide_netdev_current(const char *name)
+{
+	if (!name || !READ_ONCE(g_net_hide_enabled) || !df_is_target_uid_current())
+		return false;
+	if (df_is_hidden_netdev_name(name)) {
+		atomic64_inc(&g_hit_net_hide);
+		return true;
+	}
+	return false;
+}
+
+static bool df_is_hidden_netdev_sysfs_path(const char *p)
+{
+	const char *seg = NULL;
+	char iface[32];
+	size_t i = 0;
+
+	if (!p || !READ_ONCE(g_net_hide_enabled))
+		return false;
+
+	if (strncmp(p, "/sys/", 5) == 0)
+		p += 4;
+	if (strncmp(p, "/devices/virtual/net/", 21) == 0)
+		seg = p + 21;
+	else if (strncmp(p, "/class/net/", 11) == 0)
+		seg = p + 11;
+	else
+		return false;
+
+	while (seg[i] && seg[i] != '/' && i < sizeof(iface) - 1) {
+		iface[i] = seg[i];
+		i++;
+	}
+	iface[i] = '\0';
+	return df_is_hidden_netdev_name(iface);
+}
+
+static bool df_is_stable_fs_magic(unsigned long magic)
+{
+	return magic == EXT4_SUPER_MAGIC ||
+	       magic == F2FS_SUPER_MAGIC ||
+	       magic == EROFS_SUPER_MAGIC_V1 ||
+	       magic == SQUASHFS_MAGIC ||
+	       magic == OVERLAYFS_SUPER_MAGIC ||
+	       magic == FUSE_SUPER_MAGIC ||
+	       magic == SDCARDFS_SUPER_MAGIC;
+}
+
+static u64 df_perturb_ino_raw(struct inode *inode, u64 orig_ino)
+{
+	u32 salt;
+	u64 delta;
+
+	if (!inode || !inode->i_sb || orig_ino < 16ULL)
+		return orig_ino;
+	if (!df_is_stable_fs_magic(inode->i_sb->s_magic))
+		return orig_ino;
+	if (S_ISCHR(inode->i_mode) || S_ISBLK(inode->i_mode) ||
+	    S_ISFIFO(inode->i_mode) || S_ISSOCK(inode->i_mode))
+		return orig_ino;
+
+	salt = READ_ONCE(g_anti_homo_ino_salt);
+	if (!salt)
+		return orig_ino;
+	delta = (u64)(salt & 0x000FFFFFU) + 17ULL;
+	return orig_ino + delta;
+}
+
+unsigned long df_map_vma_ino(struct file *file, unsigned long orig_ino)
+{
+	if (!file || !READ_ONCE(g_anti_homo_enabled) || !df_is_target_uid_current())
+		return orig_ino;
+	return (unsigned long)df_perturb_ino_raw(file_inode(file), (u64)orig_ino);
+}
+
+static void df_shift_ts(struct timespec64 *ts, s64 now_sec, s64 red_sec, u32 nsec_mix)
+{
+	/* Shift realistic post-2020 timestamps older than 1 hour; leave stock 2009 epoch & fresh writes intact */
+	if (ts->tv_sec > 1577836800LL && ts->tv_sec < now_sec - 3600LL) {
+		s64 nv = ts->tv_sec - red_sec;
+		if (nv < 1577836800LL)
+			nv = 1577836800LL + (red_sec & 0xFFFLL);
+		ts->tv_sec = nv;
+		ts->tv_nsec = (long)(((u64)ts->tv_nsec + (u64)nsec_mix) % 1000000000ULL);
+	}
+}
+
+void df_apply_stat(const struct path *path, struct kstat *stat)
+{
+	struct inode *inode;
+	u32 red_base, nsec_salt;
+	s64 now_sec, red_sec;
+	u32 nsec_mix;
+
+	if (!path || !path->dentry || !stat ||
+	    !READ_ONCE(g_anti_homo_enabled) || !df_is_target_uid_current())
+		return;
+
+	inode = d_backing_inode(path->dentry);
+	if (!inode || !inode->i_sb || !df_is_stable_fs_magic(inode->i_sb->s_magic))
+		return;
+	if (S_ISCHR(inode->i_mode) || S_ISBLK(inode->i_mode) ||
+	    S_ISFIFO(inode->i_mode) || S_ISSOCK(inode->i_mode))
+		return;
+
+	stat->ino = df_perturb_ino_raw(inode, stat->ino);
+
+	red_base = READ_ONCE(g_anti_homo_time_reduce_sec);
+	nsec_salt = READ_ONCE(g_anti_homo_time_nsec_salt);
+	if (red_base > 0) {
+		now_sec = (s64)ktime_get_real_seconds();
+		if (now_sec > 1700000000LL) {
+			red_sec = (s64)red_base + (s64)((inode->i_ino ^ nsec_salt) & 0x3FFU);
+			nsec_mix = (u32)((nsec_salt + (u32)(inode->i_ino * 131ULL)) % 1000000000U);
+			df_shift_ts(&stat->mtime, now_sec, red_sec, nsec_mix);
+			df_shift_ts(&stat->ctime, now_sec, red_sec, nsec_mix);
+			df_shift_ts(&stat->atime, now_sec, red_sec, nsec_mix);
+		}
+	}
+	atomic64_inc(&g_hit_stat);
+}
+
+/* Dynamic Ring-0 battery sysfs matching BatteryHooker.java exact formula & UTC wall-clock */
+static bool df_kernfs_try_battery_show(struct seq_file *sf, const char *kpath)
+{
+	const char *ps, *slash, *attr;
+	u32 seed, base_lvl, floor_lvl, sec_of_day;
+	s32 lvl, temp_tenths, temp_now, cur_ua, mv;
+	u64 now_sec, full_uah, design_uah, charge_cnt;
+
+	if (!READ_ONCE(g_battery_enabled) || !kpath)
+		return false;
+
+	ps = strstr(kpath, "/power_supply/");
+	if (!ps)
+		return false;
+	ps += 14; /* points to "<supply>/<attr>" */
+	slash = strchr(ps, '/');
+	if (!slash || !slash[1] || strchr(slash + 1, '/'))
+		return false;
+	attr = slash + 1;
+
+	/* Charger supplies (usb, ac, wireless, gcpm, tcpm*, dc): report offline while discharging */
+	if (!((slash - ps) == 7 && memcmp(ps, "battery", 7) == 0)) {
+		if (strcmp(attr, "online") == 0) {
+			seq_puts(sf, "0\n");
+			atomic64_inc(&g_hit_battery);
+			return true;
+		}
+		if (strcmp(attr, "current_max") == 0 || strcmp(attr, "voltage_max") == 0) {
+			seq_puts(sf, "0\n");
+			atomic64_inc(&g_hit_battery);
+			return true;
+		}
+		return false;
+	}
+
+	seed = READ_ONCE(g_battery_seed);
+	base_lvl = 42U + ((seed & 0x7fffffffU) % 48U);
+	floor_lvl = 25U + (seed & 7U);
+	temp_tenths = 250 + (s32)(((seed >> 8) & 0x7fffffffU) % 80U);
+	cur_ua = -(180000 + (s32)(((seed >> 16) & 0x7fffffffU) % 160000U));
+	now_sec = (u64)ktime_get_real_seconds();
+	sec_of_day = (u32)(now_sec % 86400ULL);
+	lvl = (s32)base_lvl - (s32)(sec_of_day / 1320U);
+	if (lvl < (s32)floor_lvl)
+		lvl = (s32)floor_lvl;
+	mv = 3350 + lvl * 10;
+	temp_now = temp_tenths + (s32)((now_sec / 300ULL) % 5ULL) - 2;
+	full_uah = READ_ONCE(g_battery_full_uah);
+	if (!full_uah)
+		full_uah = 5000000ULL;
+	design_uah = READ_ONCE(g_battery_design_uah);
+	if (!design_uah)
+		design_uah = full_uah;
+	charge_cnt = div64_u64(full_uah * (u64)lvl, 100ULL);
+
+	if (strcmp(attr, "status") == 0) {
+		seq_puts(sf, "Discharging\n");
+	} else if (strcmp(attr, "capacity") == 0) {
+		seq_printf(sf, "%d\n", lvl);
+	} else if (strcmp(attr, "capacity_level") == 0) {
+		seq_puts(sf, lvl >= 95 ? "Full\n" : lvl >= 80 ? "High\n" : lvl >= 15 ? "Normal\n" : "Low\n");
+	} else if (strcmp(attr, "voltage_now") == 0 || strcmp(attr, "voltage_ocv") == 0) {
+		seq_printf(sf, "%d\n", mv * 1000);
+	} else if (strcmp(attr, "current_now") == 0 || strcmp(attr, "current_avg") == 0) {
+		seq_printf(sf, "%d\n", cur_ua);
+	} else if (strcmp(attr, "temp") == 0) {
+		seq_printf(sf, "%d\n", temp_now);
+	} else if (strcmp(attr, "charge_counter") == 0) {
+		seq_printf(sf, "%llu\n", (unsigned long long)charge_cnt);
+	} else if (strcmp(attr, "charge_full") == 0) {
+		seq_printf(sf, "%llu\n", (unsigned long long)full_uah);
+	} else if (strcmp(attr, "charge_full_design") == 0) {
+		seq_printf(sf, "%llu\n", (unsigned long long)design_uah);
+	} else if (strcmp(attr, "present") == 0) {
+		seq_puts(sf, "1\n");
+	} else if (strcmp(attr, "health") == 0) {
+		seq_puts(sf, "Good\n");
+	} else {
+		return false;
+	}
+
+	atomic64_inc(&g_hit_battery);
+	return true;
+}
+
 static bool df_proc_text_blob_show(struct seq_file *m, u32 slot)
 {
 	bool handled = false;
@@ -477,6 +778,9 @@ bool df_kernfs_seq_show(struct seq_file *sf, struct kernfs_node *kn)
 	if (plen <= 0 || plen >= (int)sizeof(kpath))
 		return false;
 
+	if (df_kernfs_try_battery_show(sf, kpath))
+		return true;
+
 	down_read(&g_df_sem);
 	if (g_sysfs_entries && g_sysfs_count > 0) {
 		for (i = 0; i < g_sysfs_count; i++) {
@@ -516,6 +820,11 @@ bool df_kernfs_should_filter_child(struct kernfs_node *parent, struct kernfs_nod
 		return true;
 	}
 
+	if (df_is_hidden_netdev_sysfs_path(kpath)) {
+		atomic64_inc(&g_hit_net_hide);
+		return true;
+	}
+
 	down_read(&g_df_sem);
 	for (i = 0; i < g_path_rule_count; i++) {
 		const char *rule = g_path_rules[i];
@@ -551,6 +860,11 @@ bool df_should_filter_path_name(const char *path_str)
 	cores = READ_ONCE(g_target_cpu_cores);
 	if (cores && df_is_excess_cpu_path(path_str, cores)) {
 		atomic64_inc(&g_hit_filter);
+		return true;
+	}
+
+	if (df_is_hidden_netdev_sysfs_path(path_str)) {
+		atomic64_inc(&g_hit_net_hide);
 		return true;
 	}
 
@@ -745,13 +1059,24 @@ static void df_reset_all_locked(void)
 
 	g_uname_release[0] = '\0';
 	g_uname_version[0] = '\0';
+	g_uname_domainname[0] = '\0';
 	g_proc_version[0] = '\0';
 
 	WRITE_ONCE(g_uptime_offset_sec, 0);
 	WRITE_ONCE(g_totalram_bytes, 0);
 	WRITE_ONCE(g_storage_total_bytes, 0);
 	WRITE_ONCE(g_storage_avail_bytes, 0);
+	WRITE_ONCE(g_storage_reserve_bytes, 0);
 	WRITE_ONCE(g_target_cpu_cores, 0);
+	WRITE_ONCE(g_anti_homo_enabled, 0);
+	WRITE_ONCE(g_anti_homo_ino_salt, 0);
+	WRITE_ONCE(g_anti_homo_time_reduce_sec, 0);
+	WRITE_ONCE(g_anti_homo_time_nsec_salt, 0);
+	WRITE_ONCE(g_net_hide_enabled, 0);
+	WRITE_ONCE(g_battery_enabled, 0);
+	WRITE_ONCE(g_battery_seed, 0);
+	WRITE_ONCE(g_battery_full_uah, 0);
+	WRITE_ONCE(g_battery_design_uah, 0);
 
 	g_boot_id_valid = false;
 	memset(g_boot_id, 0, sizeof(g_boot_id));
@@ -887,6 +1212,7 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 		WRITE_ONCE(g_totalram_bytes, req.totalram_bytes);
 		WRITE_ONCE(g_storage_total_bytes, req.storage_total_bytes);
 		WRITE_ONCE(g_storage_avail_bytes, req.storage_avail_bytes);
+		WRITE_ONCE(g_storage_reserve_bytes, req.storage_reserve_bytes);
 		WRITE_ONCE(g_target_cpu_cores, req.target_cpu_cores);
 		return 0;
 	}
@@ -1070,6 +1396,12 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 		st.hit_statfs = (u64)atomic64_read(&g_hit_statfs);
 		st.hit_prop_redir = (u64)atomic64_read(&g_hit_prop_redir);
 		st.hit_filter = (u64)atomic64_read(&g_hit_filter);
+		st.hit_net_hide = (u64)atomic64_read(&g_hit_net_hide);
+		st.hit_stat = (u64)atomic64_read(&g_hit_stat);
+		st.hit_battery = (u64)atomic64_read(&g_hit_battery);
+		st.anti_homo_enabled = READ_ONCE(g_anti_homo_enabled);
+		st.net_hide_enabled = READ_ONCE(g_net_hide_enabled);
+		st.battery_enabled = READ_ONCE(g_battery_enabled);
 
 		if (!arg || copy_to_user(arg, &st, sizeof(st)))
 			return -EFAULT;
@@ -1194,6 +1526,40 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 		up_write(&g_df_sem);
 		if (otbl)
 			kfree_rcu(otbl, rcu);
+		return 0;
+	}
+
+	case DF_CMD_SET_ANTI_HOMO: {
+		struct df_cmd_anti_homo req;
+		if (!arg || copy_from_user(&req, arg, sizeof(req)))
+			return -EFAULT;
+		req.domainname[sizeof(req.domainname) - 1] = '\0';
+		down_write(&g_df_sem);
+		strscpy(g_uname_domainname, req.domainname, sizeof(g_uname_domainname));
+		WRITE_ONCE(g_anti_homo_ino_salt, req.ino_salt);
+		WRITE_ONCE(g_anti_homo_time_reduce_sec, req.time_reduce_sec);
+		WRITE_ONCE(g_anti_homo_time_nsec_salt, req.time_nsec_salt);
+		WRITE_ONCE(g_anti_homo_enabled, req.enabled ? 1U : 0U);
+		up_write(&g_df_sem);
+		return 0;
+	}
+
+	case DF_CMD_SET_NET_HIDE: {
+		struct df_cmd_net_hide req;
+		if (!arg || copy_from_user(&req, arg, sizeof(req)))
+			return -EFAULT;
+		WRITE_ONCE(g_net_hide_enabled, req.enabled ? 1U : 0U);
+		return 0;
+	}
+
+	case DF_CMD_SET_BATTERY: {
+		struct df_cmd_battery req;
+		if (!arg || copy_from_user(&req, arg, sizeof(req)))
+			return -EFAULT;
+		WRITE_ONCE(g_battery_seed, req.seed);
+		WRITE_ONCE(g_battery_full_uah, req.full_uah);
+		WRITE_ONCE(g_battery_design_uah, req.design_uah);
+		WRITE_ONCE(g_battery_enabled, req.enabled ? 1U : 0U);
 		return 0;
 	}
 

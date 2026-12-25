@@ -20,7 +20,7 @@ typedef uint8_t  __u8;
 /* Private root-only control channel via sys_reboot */
 #define DF_CTRL_MAGIC1           0xDF158001U
 #define DF_CTRL_MAGIC2           0x20261225U
-#define DF_KERNEL_API_VERSION    0x00010002U
+#define DF_KERNEL_API_VERSION    0x00010003U
 
 /* Commands */
 #define DF_CMD_PING              0x01U
@@ -42,6 +42,9 @@ typedef uint8_t  __u8;
 #define DF_CMD_ADD_FILE_REDIR    0x11U
 #define DF_CMD_ADD_SCOPE_PID     0x12U
 #define DF_CMD_CLEAR_SCOPE_PIDS  0x13U
+#define DF_CMD_SET_ANTI_HOMO     0x14U
+#define DF_CMD_SET_NET_HIDE      0x15U
+#define DF_CMD_SET_BATTERY       0x16U
 
 /* Limits */
 #define DF_MAX_UIDS              256U
@@ -89,6 +92,7 @@ struct df_cmd_mem_storage {
 	__u64 storage_avail_bytes;
 	__u32 target_cpu_cores;
 	__u32 reserved;
+	__u64 storage_reserve_bytes;
 };
 
 struct df_cmd_boot_id {
@@ -126,6 +130,27 @@ struct df_cmd_scope_pid {
 	__u32 uid;
 };
 
+struct df_cmd_anti_homo {
+	__u32 enabled;
+	__u32 ino_salt;
+	__u32 time_reduce_sec;
+	__u32 time_nsec_salt;
+	char  domainname[65];
+	__u8  pad[7];
+};
+
+struct df_cmd_net_hide {
+	__u32 enabled;
+	__u32 reserved;
+};
+
+struct df_cmd_battery {
+	__u32 enabled;
+	__u32 seed;
+	__u64 full_uah;
+	__u64 design_uah;
+};
+
 struct df_cmd_stats {
 	__u32 api_version;
 	__u32 enabled;
@@ -139,6 +164,13 @@ struct df_cmd_stats {
 	__u64 hit_statfs;
 	__u64 hit_prop_redir;
 	__u64 hit_filter;
+	__u64 hit_net_hide;
+	__u64 hit_stat;
+	__u64 hit_battery;
+	__u32 anti_homo_enabled;
+	__u32 net_hide_enabled;
+	__u32 battery_enabled;
+	__u32 reserved;
 };
 
 #ifdef __KERNEL__
@@ -153,6 +185,7 @@ struct kernfs_node;
 struct filename;
 struct file;
 struct path;
+struct kstat;
 
 extern struct static_key_false df_enabled_key;
 
@@ -178,8 +211,17 @@ bool df_has_blob_for_current(u32 slot);
 int  df_seq_write_blob(struct seq_file *m, u32 slot);
 int  df_cpuinfo_proc_show(struct seq_file *m, void *v);
 bool df_meminfo_proc_show(struct seq_file *m);
+void df_scale_meminfo_values(struct sysinfo *i, long *available, long *cached);
 bool df_proc_cmdline_show(struct seq_file *m);
 bool df_proc_bootconfig_show(struct seq_file *m);
+
+/* anti-homogenization synchronized stat / maps inode & timestamps */
+void df_apply_stat(const struct path *path, struct kstat *stat);
+unsigned long df_map_vma_ino(struct file *file, unsigned long orig_ino);
+
+/* Ring-0 VPN / tunnel netdev hiding */
+bool df_is_hidden_netdev_name(const char *name);
+bool df_should_hide_netdev_current(const char *name);
 
 /* /sys (kernfs) KV & filtering */
 bool df_kernfs_seq_show(struct seq_file *sf, struct kernfs_node *kn);

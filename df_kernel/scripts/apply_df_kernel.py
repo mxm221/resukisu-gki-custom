@@ -345,8 +345,16 @@ def patch_proc_meminfo(root: Path) -> list[str]:
         "\tif (df_meminfo_proc_show(m))\n\t\treturn 0;\n\n\tsi_meminfo(&i);\n\tsi_swapinfo(&i);",
         "df_meminfo_proc_show(m)",
     )
+    text = replace_exact_once(
+        text,
+        rel,
+        "meminfo_scale_values",
+        "\tavailable = si_mem_available();\n",
+        "\tavailable = si_mem_available();\n\tdf_scale_meminfo_values(&i, &available, &cached);\n",
+        "df_scale_meminfo_values(",
+    )
     write_unix(p, text)
-    return ["include", "meminfo_proc_show"]
+    return ["include", "meminfo_proc_show", "meminfo_scale_values"]
 
 
 def patch_proc_uptime(root: Path) -> list[str]:
@@ -455,6 +463,30 @@ def patch_proc_task_mmu(root: Path) -> list[str]:
     text = replace_in_function(
         text,
         rel,
+        "show_map_vma_ino_align",
+        "show_map_vma(struct seq_file *m, struct vm_area_struct *vma)",
+        "static int show_map(struct seq_file *m, void *v)",
+        (
+            "\tstart = vma->vm_start;\n"
+            "\tend = VMA_PAD_START(vma);\n"
+            "\tshow_vma_header_prefix(m, start, end, flags, pgoff, dev, ino);\n\n"
+            "\t/*\n"
+            "\t * Print the dentry name"
+        ),
+        (
+            "\tif (file)\n"
+            "\t\tino = df_map_vma_ino(file, ino);\n\n"
+            "\tstart = vma->vm_start;\n"
+            "\tend = VMA_PAD_START(vma);\n"
+            "\tshow_vma_header_prefix(m, start, end, flags, pgoff, dev, ino);\n\n"
+            "\t/*\n"
+            "\t * Print the dentry name"
+        ),
+        "df_map_vma_ino(file, ino)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
         "show_map_vma_prop_path",
         "show_map_vma(struct seq_file *m, struct vm_area_struct *vma)",
         "static int show_map(struct seq_file *m, void *v)",
@@ -484,7 +516,7 @@ def patch_proc_task_mmu(root: Path) -> list[str]:
         "seq_puts(m, \" file=\");\n\t\tif (!df_seq_file_path_prop(m, file))",
     )
     write_unix(p, text)
-    return ["include", "show_map_vma_prop_path", "show_numa_map_prop_path"]
+    return ["include", "show_map_vma_ino_align", "show_map_vma_prop_path", "show_numa_map_prop_path"]
 
 
 def patch_proc_namespace(root: Path) -> list[str]:
@@ -923,8 +955,23 @@ def patch_fs_stat(root: Path) -> list[str]:
         ),
         "df_should_filter_path_name(filename->name)",
     )
+    text = replace_in_function(
+        text,
+        rel,
+        "vfs_getattr_anti_homo",
+        "int vfs_getattr(const struct path *path, struct kstat *stat,",
+        "EXPORT_SYMBOL(vfs_getattr);",
+        "\treturn vfs_getattr_nosec(path, stat, request_mask, query_flags);",
+        (
+            "\tretval = vfs_getattr_nosec(path, stat, request_mask, query_flags);\n"
+            "\tif (!retval)\n"
+            "\t\tdf_apply_stat(path, stat);\n"
+            "\treturn retval;"
+        ),
+        "df_apply_stat(path, stat)",
+    )
     write_unix(p, text)
-    return ["include", "vfs_statx_filter_redir"]
+    return ["include", "vfs_statx_filter_redir", "vfs_getattr_anti_homo"]
 
 
 def patch_fs_statfs(root: Path) -> list[str]:
@@ -952,6 +999,257 @@ def patch_fs_statfs(root: Path) -> list[str]:
     return ["include", "statfs_by_dentry_align"]
 
 
+def patch_net_rtnetlink(root: Path) -> list[str]:
+    rel = "net/core/rtnetlink.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/if_bridge.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "rtnl_dump_ifinfo_net_hide",
+        "static int rtnl_dump_ifinfo(struct sk_buff *skb, struct netlink_callback *cb)",
+        "out:\n\terr = skb->len;",
+        "\t\thlist_for_each_entry(dev, head, index_hlist) {\n",
+        (
+            "\t\thlist_for_each_entry(dev, head, index_hlist) {\n"
+            "\t\t\tif (df_should_hide_netdev_current(dev->name))\n"
+            "\t\t\t\tgoto cont;\n"
+        ),
+        "df_should_hide_netdev_current(dev->name)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "rtnl_getlink_net_hide",
+        "static int rtnl_getlink(struct sk_buff *skb, struct nlmsghdr *nlh,",
+        "static int rtnl_alt_ifname(",
+        "\terr = -ENODEV;\n\tif (dev == NULL)\n\t\tgoto out;",
+        (
+            "\terr = -ENODEV;\n"
+            "\tif (dev == NULL || df_should_hide_netdev_current(dev->name))\n"
+            "\t\tgoto out;"
+        ),
+        "df_should_hide_netdev_current(dev->name)",
+    )
+    write_unix(p, text)
+    return ["include", "rtnl_dump_ifinfo_net_hide", "rtnl_getlink_net_hide"]
+
+
+def patch_net_procfs(root: Path) -> list[str]:
+    rel = "net/core/net-procfs.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <net/wext.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "dev_seq_show_net_hide",
+        "static int dev_seq_show(struct seq_file *seq, void *v)",
+        "static u32 softnet_backlog_len(",
+        "\telse\n\t\tdev_seq_printf_stats(seq, v);",
+        (
+            "\telse if (!df_should_hide_netdev_current(((struct net_device *)v)->name))\n"
+            "\t\tdev_seq_printf_stats(seq, v);"
+        ),
+        "df_should_hide_netdev_current(",
+    )
+    write_unix(p, text)
+    return ["include", "dev_seq_show_net_hide"]
+
+
+def patch_net_devinet(root: Path) -> list[str]:
+    rel = "net/ipv4/devinet.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <net/ip_fib.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "inet_dump_ifaddr_single_hide",
+        "static int inet_dump_ifaddr(struct sk_buff *skb, struct netlink_callback *cb)",
+        "static void rtmsg_ifa(",
+        "\t\t\tdev = __dev_get_by_index(tgt_net, fillargs.ifindex);\n\t\t\tif (!dev) {",
+        (
+            "\t\t\tdev = __dev_get_by_index(tgt_net, fillargs.ifindex);\n"
+            "\t\t\tif (!dev || df_should_hide_netdev_current(dev->name)) {"
+        ),
+        "!dev || df_should_hide_netdev_current(dev->name)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "inet_dump_ifaddr_loop_hide",
+        "static int inet_dump_ifaddr(struct sk_buff *skb, struct netlink_callback *cb)",
+        "static void rtmsg_ifa(",
+        "\t\thlist_for_each_entry_rcu(dev, head, index_hlist) {\n",
+        (
+            "\t\thlist_for_each_entry_rcu(dev, head, index_hlist) {\n"
+            "\t\t\tif (df_should_hide_netdev_current(dev->name))\n"
+            "\t\t\t\tgoto cont;\n"
+        ),
+        "goto cont;\n\t\t\tif (idx < s_idx)",
+    )
+    write_unix(p, text)
+    return ["include", "inet_dump_ifaddr_single_hide", "inet_dump_ifaddr_loop_hide"]
+
+
+def patch_net_fib_trie(root: Path) -> list[str]:
+    rel = "net/ipv4/fib_trie.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/export.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "fib_route_seq_show_net_hide",
+        "static int fib_route_seq_show(struct seq_file *seq, void *v)",
+        "static const struct seq_operations fib_route_seq_ops =",
+        "\t\tif (fi) {\n\t\t\tstruct fib_nh_common *nhc = fib_info_nhc(fi, 0);",
+        (
+            "\t\tif (fi) {\n"
+            "\t\t\tstruct fib_nh_common *nhc = fib_info_nhc(fi, 0);\n"
+            "\t\t\tif (nhc->nhc_dev && df_should_hide_netdev_current(nhc->nhc_dev->name))\n"
+            "\t\t\t\tcontinue;"
+        ),
+        "df_should_hide_netdev_current(nhc->nhc_dev->name)",
+    )
+    write_unix(p, text)
+    return ["include", "fib_route_seq_show_net_hide"]
+
+
+def patch_net_arp(root: Path) -> list[str]:
+    rel = "net/ipv4/arp.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/netfilter_arp.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "arp_format_neigh_net_hide",
+        "static void arp_format_neigh_entry(struct seq_file *seq,",
+        "static void arp_format_pneigh_entry(",
+        "\tstruct net_device *dev = n->dev;\n\tint hatype = dev->type;",
+        (
+            "\tstruct net_device *dev = n->dev;\n"
+            "\tint hatype = dev->type;\n\n"
+            "\tif (dev && df_should_hide_netdev_current(dev->name))\n"
+            "\t\treturn;"
+        ),
+        "df_should_hide_netdev_current(dev->name)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "arp_format_pneigh_net_hide",
+        "static void arp_format_pneigh_entry(struct seq_file *seq,",
+        "static int arp_seq_show(",
+        "\tstruct net_device *dev = n->dev;\n\tint hatype = dev ? dev->type : 0;",
+        (
+            "\tstruct net_device *dev = n->dev;\n"
+            "\tint hatype = dev ? dev->type : 0;\n\n"
+            "\tif (dev && df_should_hide_netdev_current(dev->name))\n"
+            "\t\treturn;"
+        ),
+        "df_should_hide_netdev_current(dev->name)",
+    )
+    write_unix(p, text)
+    return ["include", "arp_format_neigh_net_hide", "arp_format_pneigh_net_hide"]
+
+
+def patch_net_addrconf(root: Path) -> list[str]:
+    rel = "net/ipv6/addrconf.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/capability.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "if6_seq_show_net_hide",
+        "static int if6_seq_show(struct seq_file *seq, void *v)",
+        "static const struct seq_operations if6_seq_ops =",
+        "\tstruct inet6_ifaddr *ifp = (struct inet6_ifaddr *)v;",
+        (
+            "\tstruct inet6_ifaddr *ifp = (struct inet6_ifaddr *)v;\n"
+            "\tif (ifp->idev && ifp->idev->dev &&\n"
+            "\t    df_should_hide_netdev_current(ifp->idev->dev->name))\n"
+            "\t\treturn 0;"
+        ),
+        "df_should_hide_netdev_current(ifp->idev->dev->name)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "inet6_dump_addr_single_hide",
+        "static int inet6_dump_addr(struct sk_buff *skb, struct netlink_callback *cb,",
+        "static int inet6_dump_ifaddr(",
+        "\t\t\tdev = __dev_get_by_index(tgt_net, fillargs.ifindex);\n\t\t\tif (!dev) {",
+        (
+            "\t\t\tdev = __dev_get_by_index(tgt_net, fillargs.ifindex);\n"
+            "\t\t\tif (!dev || df_should_hide_netdev_current(dev->name)) {"
+        ),
+        "!dev || df_should_hide_netdev_current(dev->name)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "inet6_dump_addr_loop_hide",
+        "static int inet6_dump_addr(struct sk_buff *skb, struct netlink_callback *cb,",
+        "static int inet6_dump_ifaddr(",
+        "\t\thlist_for_each_entry_rcu(dev, head, index_hlist) {\n",
+        (
+            "\t\thlist_for_each_entry_rcu(dev, head, index_hlist) {\n"
+            "\t\t\tif (df_should_hide_netdev_current(dev->name))\n"
+            "\t\t\t\tgoto cont;\n"
+        ),
+        "goto cont;\n\t\t\tif (idx < s_idx)",
+    )
+    write_unix(p, text)
+    return ["include", "if6_seq_show_net_hide", "inet6_dump_addr_single_hide", "inet6_dump_addr_loop_hide"]
+
+
+def patch_net_dev_ioctl(root: Path) -> list[str]:
+    rel = "net/core/dev_ioctl.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <net/wext.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "dev_ifname_net_hide",
+        "static int dev_ifname(struct net *net, struct ifreq *ifr)",
+        "int dev_ifconf(",
+        "\tifr->ifr_name[IFNAMSIZ-1] = 0;\n\treturn netdev_get_name(net, ifr->ifr_name, ifr->ifr_ifindex);",
+        (
+            "\tint ret;\n"
+            "\tifr->ifr_name[IFNAMSIZ-1] = 0;\n"
+            "\tret = netdev_get_name(net, ifr->ifr_name, ifr->ifr_ifindex);\n"
+            "\tif (!ret && df_should_hide_netdev_current(ifr->ifr_name)) {\n"
+            "\t\tifr->ifr_name[0] = '\\0';\n"
+            "\t\treturn -ENODEV;\n"
+            "\t}\n"
+            "\treturn ret;"
+        ),
+        "df_should_hide_netdev_current(ifr->ifr_name)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "dev_ifconf_net_hide",
+        "int dev_ifconf(struct net *net, struct ifconf __user *uifc)",
+        "static int dev_getifmap(",
+        "\tfor_each_netdev(net, dev) {\n",
+        (
+            "\tfor_each_netdev(net, dev) {\n"
+            "\t\tif (df_should_hide_netdev_current(dev->name))\n"
+            "\t\t\tcontinue;\n"
+        ),
+        "df_should_hide_netdev_current(dev->name)",
+    )
+    write_unix(p, text)
+    return ["include", "dev_ifname_net_hide", "dev_ifconf_net_hide"]
+
+
 def patch_kallsyms(root: Path) -> list[str]:
     rel = "scripts/kallsyms.c"
     p = root / rel
@@ -972,6 +1270,13 @@ def patch_kallsyms(root: Path) -> list[str]:
         "df_seq_",
         "df_cpuinfo_",
         "df_meminfo_proc_show",
+        "df_scale_meminfo_values",
+        "df_map_vma_ino",
+        "df_is_hidden_netdev_",
+        "df_should_hide_netdev_",
+        "df_is_stable_fs_magic",
+        "df_perturb_ino_raw",
+        "df_shift_ts",
         "df_kernfs_",
         "df_should_filter_path_name",
         "df_maybe_redirect_prop_name",
@@ -986,6 +1291,9 @@ def patch_kallsyms(root: Path) -> list[str]:
         "g_totalram_bytes",
         "g_storage_",
         "g_target_cpu_cores",
+        "g_anti_homo_",
+        "g_net_hide_",
+        "g_battery_",
         "g_boot_id",
         "g_blobs",
         "g_sysfs_",
@@ -1063,6 +1371,13 @@ def main() -> int:
         ("fs/open.c", patch_fs_open),
         ("fs/stat.c", patch_fs_stat),
         ("fs/statfs.c", patch_fs_statfs),
+        ("net/core/rtnetlink.c", patch_net_rtnetlink),
+        ("net/core/net-procfs.c", patch_net_procfs),
+        ("net/ipv4/devinet.c", patch_net_devinet),
+        ("net/ipv4/fib_trie.c", patch_net_fib_trie),
+        ("net/ipv4/arp.c", patch_net_arp),
+        ("net/ipv6/addrconf.c", patch_net_addrconf),
+        ("net/core/dev_ioctl.c", patch_net_dev_ioctl),
         ("scripts/kallsyms.c", patch_kallsyms),
     ]
 
