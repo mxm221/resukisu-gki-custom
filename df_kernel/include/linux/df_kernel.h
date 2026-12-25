@@ -20,7 +20,7 @@ typedef uint8_t  __u8;
 /* Private root-only control channel via sys_reboot */
 #define DF_CTRL_MAGIC1           0xDF158001U
 #define DF_CTRL_MAGIC2           0x20261225U
-#define DF_KERNEL_API_VERSION    0x00010003U
+#define DF_KERNEL_API_VERSION    0x00010004U
 
 /* Commands */
 #define DF_CMD_PING              0x01U
@@ -45,6 +45,13 @@ typedef uint8_t  __u8;
 #define DF_CMD_SET_ANTI_HOMO     0x14U
 #define DF_CMD_SET_NET_HIDE      0x15U
 #define DF_CMD_SET_BATTERY       0x16U
+#define DF_CMD_SET_V4_OPTS       0x17U
+
+/* v4 feature flags */
+#define DF_V4_OPT_AUTO_VMA_REMAP (1U << 0)
+#define DF_V4_OPT_ISOLATED_SCOPE (1U << 1)
+#define DF_V4_OPT_SETTINGS_PROPS (1U << 2)
+#define DF_V4_OPT_SHELL_PROPS    (1U << 3)
 
 /* Limits */
 #define DF_MAX_UIDS              256U
@@ -151,6 +158,11 @@ struct df_cmd_battery {
 	__u64 design_uah;
 };
 
+struct df_cmd_v4_opts {
+	__u32 flags;
+	__u32 reserved;
+};
+
 struct df_cmd_stats {
 	__u32 api_version;
 	__u32 enabled;
@@ -170,7 +182,8 @@ struct df_cmd_stats {
 	__u32 anti_homo_enabled;
 	__u32 net_hide_enabled;
 	__u32 battery_enabled;
-	__u32 reserved;
+	__u32 v4_opts;
+	__u64 hit_vma_remap;
 };
 
 #ifdef __KERNEL__
@@ -232,6 +245,10 @@ bool df_should_filter_path_name(const char *path_str);
 struct filename *df_maybe_redirect_prop_name(const char *orig_name);
 bool df_rewrite_prop_path_buf(const char *in_path, char *out_buf, size_t out_sz);
 bool df_seq_file_path_prop(struct seq_file *m, struct file *file);
+
+/* v4 auto VMA remap & display-only process scope hooks */
+void df_on_uid_change(void);
+void df_on_comm_change(const char *comm);
 
 #endif /* __KERNEL__ */
 #endif /* _LINUX_DF_KERNEL_H */

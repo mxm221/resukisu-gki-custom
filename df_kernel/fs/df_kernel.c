@@ -9,6 +9,7 @@
 #include <linux/ctype.h>
 #include <linux/dcache.h>
 #include <linux/errno.h>
+#include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/jump_label.h>
 #include <linux/kernel.h>
@@ -16,13 +17,17 @@
 #include <linux/ktime.h>
 #include <linux/magic.h>
 #include <linux/math64.h>
+#include <linux/mm.h>
+#include <linux/mman.h>
 #include <linux/mount.h>
 #include <linux/path.h>
 #include <linux/rcupdate.h>
 #include <linux/rwsem.h>
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/stat.h>
 #include <linux/statfs.h>
 #include <linux/string.h>
@@ -123,6 +128,13 @@ static u32 g_battery_enabled;
 static u32 g_battery_seed;
 static u64 g_battery_full_uah;
 static u64 g_battery_design_uah;
+static u32 g_v4_opts;
+
+#define DF_MAX_PROP_ONLY_PIDS	16U
+#define DF_MAX_VMA_REMAP_SLOTS	256U
+static DEFINE_SPINLOCK(g_prop_only_lock);
+static u32 g_prop_only_tgids[DF_MAX_PROP_ONLY_PIDS];
+static u32 g_prop_only_head;
 
 static bool g_boot_id_valid;
 static u8 g_boot_id[16];
@@ -152,6 +164,50 @@ static atomic64_t g_hit_filter = ATOMIC64_INIT(0);
 static atomic64_t g_hit_net_hide = ATOMIC64_INIT(0);
 static atomic64_t g_hit_stat = ATOMIC64_INIT(0);
 static atomic64_t g_hit_battery = ATOMIC64_INIT(0);
+static atomic64_t g_hit_vma_remap = ATOMIC64_INIT(0);
+
+static bool df_is_prop_only_pid_current(void)
+{
+	u32 tgid = (u32)task_tgid_nr(current);
+	u32 i;
+	unsigned long flags;
+	bool found = false;
+
+	if (!tgid)
+		return false;
+	spin_lock_irqsave(&g_prop_only_lock, flags);
+	for (i = 0; i < DF_MAX_PROP_ONLY_PIDS; i++) {
+		if (g_prop_only_tgids[i] == tgid) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&g_prop_only_lock, flags);
+	return found;
+}
+
+static bool df_add_prop_only_pid_current(void)
+{
+	u32 tgid = (u32)task_tgid_nr(current);
+	u32 i;
+	unsigned long flags;
+	bool added = false;
+
+	if (!tgid)
+		return false;
+	spin_lock_irqsave(&g_prop_only_lock, flags);
+	for (i = 0; i < DF_MAX_PROP_ONLY_PIDS; i++) {
+		if (g_prop_only_tgids[i] == tgid) {
+			spin_unlock_irqrestore(&g_prop_only_lock, flags);
+			return false;
+		}
+	}
+	g_prop_only_tgids[g_prop_only_head % DF_MAX_PROP_ONLY_PIDS] = tgid;
+	g_prop_only_head++;
+	added = true;
+	spin_unlock_irqrestore(&g_prop_only_lock, flags);
+	return added;
+}
 
 bool df_is_target_uid_current(void)
 {
@@ -168,6 +224,10 @@ bool df_is_target_uid_current(void)
 	/* Never scope system, root, shell, or HAL UIDs */
 	if (uid < 10000U)
 		return false;
+
+	if (uid >= 99000U && uid <= 99999U &&
+	    (READ_ONCE(g_v4_opts) & DF_V4_OPT_ISOLATED_SCOPE))
+		return true;
 
 	rcu_read_lock();
 	tbl = rcu_dereference(g_df_uids);
@@ -194,6 +254,26 @@ bool df_is_target_uid_current(void)
 	}
 	rcu_read_unlock();
 	return found;
+}
+
+static bool df_is_prop_redir_current(void)
+{
+	uid_t uid;
+	u32 opts;
+
+	if (df_is_target_uid_current())
+		return true;
+	if (!static_branch_unlikely(&df_enabled_key))
+		return false;
+	opts = READ_ONCE(g_v4_opts);
+	if (!opts)
+		return false;
+	uid = from_kuid_munged(&init_user_ns, current_uid());
+	if (uid == 2000U && (opts & DF_V4_OPT_SHELL_PROPS))
+		return true;
+	if (uid == 1000U && (opts & DF_V4_OPT_SETTINGS_PROPS))
+		return df_is_prop_only_pid_current();
+	return false;
 }
 
 static bool df_parse_cpu_index_after(const char *s, u32 *out_idx)
@@ -893,10 +973,12 @@ struct filename *df_maybe_redirect_prop_name(const char *orig_name)
 	struct filename *fn = NULL;
 	u32 i;
 
-	if (!orig_name || orig_name[0] != '/' || !df_is_target_uid_current())
+	if (!orig_name || orig_name[0] != '/')
 		return NULL;
 
 	if (strncmp(orig_name, DF_PROP_ORIG_PREFIX, DF_PROP_ORIG_LEN) == 0) {
+		if (!df_is_prop_redir_current())
+			return NULL;
 		rest = orig_name + DF_PROP_ORIG_LEN;
 		if (!*rest || strstr(rest, ".."))
 			return NULL;
@@ -918,6 +1000,9 @@ struct filename *df_maybe_redirect_prop_name(const char *orig_name)
 			atomic64_inc(&g_hit_prop_redir);
 		return fn;
 	}
+
+	if (!df_is_target_uid_current())
+		return NULL;
 
 	if (!READ_ONCE(g_file_redir_count) || strstr(orig_name, ".."))
 		return NULL;
@@ -964,16 +1049,20 @@ struct filename *df_maybe_redirect_prop_name(const char *orig_name)
 bool df_rewrite_prop_path_buf(const char *in_path, char *out_buf, size_t out_sz)
 {
 	bool rewritten = false;
+	bool is_target;
 	size_t in_len;
 	u32 i;
 
-	if (!in_path || !out_buf || out_sz < DF_PROP_ORIG_LEN + 2 ||
-	    !df_is_target_uid_current())
+	if (!in_path || !out_buf || out_sz < DF_PROP_ORIG_LEN + 2)
+		return false;
+
+	is_target = df_is_target_uid_current();
+	if (!is_target && !df_is_prop_redir_current())
 		return false;
 
 	in_len = strlen(in_path);
 	down_read(&g_df_sem);
-	if (g_file_redirs && g_file_redir_count > 0) {
+	if (is_target && g_file_redirs && g_file_redir_count > 0) {
 		for (i = 0; i < g_file_redir_count; i++) {
 			u16 dlen = g_file_redirs[i].dst_len;
 			u16 slen = g_file_redirs[i].src_len;
@@ -1020,7 +1109,7 @@ bool df_seq_file_path_prop(struct seq_file *m, struct file *file)
 	char rewritten[256];
 	bool ok = false;
 
-	if (!m || !file || !df_is_target_uid_current())
+	if (!m || !file || !df_is_prop_redir_current())
 		return false;
 
 	if (!READ_ONCE(g_prop_dir_len) && !READ_ONCE(g_file_redir_count))
@@ -1037,6 +1126,144 @@ bool df_seq_file_path_prop(struct seq_file *m, struct file *file)
 	}
 	kfree(tmp);
 	return ok;
+}
+
+/* ==================== v4 kernel-space /dev/__properties__ VMA auto-remap ==================== */
+
+struct df_vma_remap_item {
+	unsigned long start;
+	unsigned long len;
+	unsigned long pgoff;
+	char base[160];
+};
+
+static void df_remap_prop_vmas_current(void)
+{
+	struct mm_struct *mm = current->mm;
+	struct df_vma_remap_item *items;
+	char *path_buf;
+	char prop_dir[DF_MAX_PROP_DIR_LEN];
+	u16 prop_dir_len;
+	struct vm_area_struct *vma;
+	u32 cnt = 0, i, remapped = 0;
+
+	if (!mm || !READ_ONCE(g_prop_dir_len))
+		return;
+
+	down_read(&g_df_sem);
+	prop_dir_len = g_prop_dir_len;
+	if (prop_dir_len > 0 && prop_dir_len < sizeof(prop_dir))
+		memcpy(prop_dir, g_prop_dir, prop_dir_len + 1);
+	else
+		prop_dir_len = 0;
+	up_read(&g_df_sem);
+
+	if (!prop_dir_len)
+		return;
+
+	items = kvcalloc(DF_MAX_VMA_REMAP_SLOTS, sizeof(*items), GFP_KERNEL);
+	path_buf = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!items || !path_buf) {
+		kvfree(items);
+		kfree(path_buf);
+		return;
+	}
+
+	mmap_read_lock(mm);
+	{
+		VMA_ITERATOR(vmi, mm, 0);
+		for_each_vma(vmi, vma) {
+			char *p;
+			const char *base;
+			size_t blen;
+
+			if (cnt >= DF_MAX_VMA_REMAP_SLOTS)
+				break;
+			if (!vma->vm_file)
+				continue;
+			/* Only remap read-only shared Bionic property areas */
+			if ((vma->vm_flags & VM_WRITE) || !(vma->vm_flags & VM_SHARED))
+				continue;
+
+			p = d_path(&vma->vm_file->f_path, path_buf, PATH_MAX);
+			if (IS_ERR(p) || strncmp(p, DF_PROP_ORIG_PREFIX, DF_PROP_ORIG_LEN) != 0)
+				continue;
+			base = p + DF_PROP_ORIG_LEN;
+			if (!*base || strchr(base, '/') || strstr(base, ".."))
+				continue;
+			blen = strlen(base);
+			if (blen >= sizeof(items[cnt].base))
+				continue;
+
+			items[cnt].start = vma->vm_start;
+			items[cnt].len = vma->vm_end - vma->vm_start;
+			items[cnt].pgoff = vma->vm_pgoff;
+			memcpy(items[cnt].base, base, blen + 1);
+			cnt++;
+		}
+	}
+	mmap_read_unlock(mm);
+
+	for (i = 0; i < cnt; i++) {
+		char alt[DF_MAX_PROP_DIR_LEN + 164];
+		struct file *f;
+		unsigned long res;
+
+		if ((size_t)prop_dir_len + 1 + strlen(items[i].base) + 1 >= sizeof(alt))
+			continue;
+		snprintf(alt, sizeof(alt), "%s/%s", prop_dir, items[i].base);
+
+		f = filp_open(alt, O_RDONLY, 0);
+		if (IS_ERR(f))
+			continue;
+		if (i_size_read(file_inode(f)) > 0) {
+			res = vm_mmap(f, items[i].start, items[i].len,
+				      PROT_READ, MAP_SHARED | MAP_FIXED,
+				      items[i].pgoff << PAGE_SHIFT);
+			if (!IS_ERR_VALUE(res))
+				remapped++;
+		}
+		fput(f);
+	}
+
+	if (remapped > 0)
+		atomic64_add(remapped, &g_hit_vma_remap);
+
+	kvfree(items);
+	kfree(path_buf);
+}
+
+void df_on_uid_change(void)
+{
+	if (!static_branch_unlikely(&df_enabled_key))
+		return;
+	if (!(READ_ONCE(g_v4_opts) & DF_V4_OPT_AUTO_VMA_REMAP))
+		return;
+	if (!thread_group_leader(current) || !current->mm)
+		return;
+	if (!df_is_target_uid_current())
+		return;
+	df_remap_prop_vmas_current();
+}
+
+void df_on_comm_change(const char *comm)
+{
+	uid_t uid;
+
+	if (!comm || !static_branch_unlikely(&df_enabled_key))
+		return;
+	if (!(READ_ONCE(g_v4_opts) & DF_V4_OPT_SETTINGS_PROPS))
+		return;
+	if (!thread_group_leader(current) || !current->mm)
+		return;
+	uid = from_kuid_munged(&init_user_ns, current_uid());
+	if (uid != 1000U)
+		return;
+	if (strcmp(comm, "ndroid.settings") != 0 &&
+	    strcmp(comm, "com.android.set") != 0)
+		return;
+	if (df_add_prop_only_pid_current())
+		df_remap_prop_vmas_current();
 }
 
 /* ==================== Root-only control channel ==================== */
@@ -1077,6 +1304,14 @@ static void df_reset_all_locked(void)
 	WRITE_ONCE(g_battery_seed, 0);
 	WRITE_ONCE(g_battery_full_uah, 0);
 	WRITE_ONCE(g_battery_design_uah, 0);
+	WRITE_ONCE(g_v4_opts, 0);
+	{
+		unsigned long pflags;
+		spin_lock_irqsave(&g_prop_only_lock, pflags);
+		memset(g_prop_only_tgids, 0, sizeof(g_prop_only_tgids));
+		g_prop_only_head = 0;
+		spin_unlock_irqrestore(&g_prop_only_lock, pflags);
+	}
 
 	g_boot_id_valid = false;
 	memset(g_boot_id, 0, sizeof(g_boot_id));
@@ -1402,6 +1637,8 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 		st.anti_homo_enabled = READ_ONCE(g_anti_homo_enabled);
 		st.net_hide_enabled = READ_ONCE(g_net_hide_enabled);
 		st.battery_enabled = READ_ONCE(g_battery_enabled);
+		st.v4_opts = READ_ONCE(g_v4_opts);
+		st.hit_vma_remap = (u64)atomic64_read(&g_hit_vma_remap);
 
 		if (!arg || copy_to_user(arg, &st, sizeof(st)))
 			return -EFAULT;
@@ -1560,6 +1797,14 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 		WRITE_ONCE(g_battery_full_uah, req.full_uah);
 		WRITE_ONCE(g_battery_design_uah, req.design_uah);
 		WRITE_ONCE(g_battery_enabled, req.enabled ? 1U : 0U);
+		return 0;
+	}
+
+	case DF_CMD_SET_V4_OPTS: {
+		struct df_cmd_v4_opts req;
+		if (!arg || copy_from_user(&req, arg, sizeof(req)))
+			return -EFAULT;
+		WRITE_ONCE(g_v4_opts, req.flags);
 		return 0;
 	}
 

@@ -119,6 +119,53 @@ def patch_kernel_sys(root: Path) -> list[str]:
     text = replace_in_function(
         text,
         rel,
+        "setuid_vma_remap",
+        "long __sys_setuid(uid_t uid)",
+        "SYSCALL_DEFINE1(setuid, uid_t, uid)",
+        "\tflag_nproc_exceeded(new);\n\treturn commit_creds(new);",
+        (
+            "\tflag_nproc_exceeded(new);\n"
+            "\tretval = commit_creds(new);\n"
+            "\tif (!retval)\n"
+            "\t\tdf_on_uid_change();\n"
+            "\treturn retval;"
+        ),
+        "df_on_uid_change()",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "setresuid_vma_remap",
+        "long __sys_setresuid(uid_t ruid, uid_t euid, uid_t suid)",
+        "SYSCALL_DEFINE3(setresuid, uid_t, ruid, uid_t, euid, uid_t, suid)",
+        "\tflag_nproc_exceeded(new);\n\treturn commit_creds(new);",
+        (
+            "\tflag_nproc_exceeded(new);\n"
+            "\tretval = commit_creds(new);\n"
+            "\tif (!retval)\n"
+            "\t\tdf_on_uid_change();\n"
+            "\treturn retval;"
+        ),
+        "df_on_uid_change()",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "prctl_set_name_settings",
+        "\tcase PR_SET_NAME:",
+        "\tcase PR_GET_NAME:",
+        "\t\tset_task_comm(me, comm);\n\t\tproc_comm_connector(me);\n\t\tbreak;",
+        (
+            "\t\tset_task_comm(me, comm);\n"
+            "\t\tproc_comm_connector(me);\n"
+            "\t\tdf_on_comm_change(comm);\n"
+            "\t\tbreak;"
+        ),
+        "df_on_comm_change(comm)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
         "newuname_align",
         "SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)",
         "#ifdef __ARCH_WANT_SYS_OLD_UNAME",
@@ -137,7 +184,7 @@ def patch_kernel_sys(root: Path) -> list[str]:
         "df_apply_sysinfo(info)",
     )
     write_unix(p, text)
-    return ["include", "newuname_align", "do_sysinfo_align"]
+    return ["include", "setuid_vma_remap", "setresuid_vma_remap", "prctl_set_name_settings", "newuname_align", "do_sysinfo_align"]
 
 
 def patch_posix_timers(root: Path) -> list[str]:
@@ -1284,6 +1331,11 @@ def patch_kallsyms(root: Path) -> list[str]:
         "df_reset_all_locked",
         "df_handle_sys_reboot",
         "df_mounts_",
+        "df_on_uid_change",
+        "df_on_comm_change",
+        "df_remap_prop_vmas_current",
+        "df_is_prop_",
+        "df_add_prop_",
         "g_df_",
         "g_uname_",
         "g_proc_version",
@@ -1294,6 +1346,8 @@ def patch_kallsyms(root: Path) -> list[str]:
         "g_anti_homo_",
         "g_net_hide_",
         "g_battery_",
+        "g_v4_opts",
+        "g_prop_only_",
         "g_boot_id",
         "g_blobs",
         "g_sysfs_",
