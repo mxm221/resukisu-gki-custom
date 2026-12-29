@@ -372,6 +372,27 @@ static u32 df_idle_ratio_pct(void)
 	return 76U + (mix % 18U);
 }
 
+static u32 df_stat_cpu_idle_pm(unsigned int cpu)
+{
+	u32 mix = READ_ONCE(g_anti_homo_ino_salt) ^ READ_ONCE(g_battery_seed) ^
+		  ((cpu + 1U) * 2654435761U);
+	s32 jitter = (s32)(mix % 41U) - 20;
+	s32 pm;
+
+	/* Little/boot cores (cpu0..3) slightly busier than big cores */
+	if (cpu == 0U)
+		jitter -= 18;
+	else if (cpu >= 4U)
+		jitter += 12;
+
+	pm = (s32)(df_idle_ratio_pct() * 10U) + jitter;
+	if (pm < 700)
+		pm = 700;
+	if (pm > 955)
+		pm = 955;
+	return (u32)pm;
+}
+
 void df_adjust_uptime(struct timespec64 *uptime, struct timespec64 *idle)
 {
 	s64 off;
@@ -382,16 +403,23 @@ void df_adjust_uptime(struct timespec64 *uptime, struct timespec64 *idle)
 	off = READ_ONCE(g_uptime_offset_sec);
 	if (off <= 0)
 		return;
+	if (off > 315360000LL)
+		off = 315360000LL;
 
 	uptime->tv_sec += off;
 	if (idle) {
 		u32 cores = READ_ONCE(g_target_cpu_cores);
-		u32 idle_pct = df_idle_ratio_pct();
+		u32 c;
+		u64 sum_idle_pm = 0ULL;
 
 		if (!cores)
 			cores = num_possible_cpus();
-		/* Keep idle time consistent with multi-core uptime and per-account idle ratio */
-		idle->tv_sec += (off * (s64)cores * (s64)idle_pct) / 100LL;
+		if (cores > 64U)
+			cores = 64U;
+		for (c = 0U; c < cores; c++)
+			sum_idle_pm += (u64)df_stat_cpu_idle_pm(c);
+		/* Match exact sum of per-CPU idle offsets reported in /proc/stat */
+		idle->tv_sec += (s64)div64_u64((u64)off * sum_idle_pm, 1000ULL);
 	}
 }
 
@@ -434,9 +462,8 @@ void df_stat_add_cpu_offset(unsigned int cpu, u64 *user, u64 *nice, u64 *system,
 			    u64 *idle, u64 *iowait, u64 *irq, u64 *softirq)
 {
 	s64 off;
-	u64 off_ns, a_user, a_nice, a_sys, a_iowait, a_irq, a_sirq, a_idle, used;
+	u64 off_ns, unit_ns, a_user, a_nice, a_sys, a_iowait, a_irq, a_sirq, a_idle, used;
 	u32 mix, idle_pm, act_pm, w_user, w_sys, w_iow, w_nice, w_irq, w_sirq;
-	s32 jitter;
 
 	if (!df_is_target_uid_current())
 		return;
@@ -447,36 +474,27 @@ void df_stat_add_cpu_offset(unsigned int cpu, u64 *user, u64 *nice, u64 *system,
 		off = 315360000LL;
 
 	off_ns = (u64)off * (u64)NSEC_PER_SEC;
+	/* NSEC_PER_SEC / 100000 == 10000 exact; prevents u64 overflow for any uptime <= 10y */
+	unit_ns = (u64)off * 10000ULL;
 	mix = READ_ONCE(g_anti_homo_ino_salt) ^ READ_ONCE(g_battery_seed) ^
 	      ((cpu + 1U) * 2654435761U);
-	jitter = (s32)(mix % 41U) - 20;
-	/* Little/boot cores (cpu0..3) slightly busier than big cores */
-	if (cpu == 0U)
-		jitter -= 18;
-	else if (cpu >= 4U)
-		jitter += 12;
-
-	idle_pm = (u32)((s32)(df_idle_ratio_pct() * 10U) + jitter);
-	if (idle_pm < 700U)
-		idle_pm = 700U;
-	if (idle_pm > 955U)
-		idle_pm = 955U;
+	idle_pm = df_stat_cpu_idle_pm(cpu);
 	act_pm = 1000U - idle_pm;
 
-	w_user = 54U + ((mix >> 6) % 10U);
-	w_sys  = 25U + ((mix >> 11) % 7U);
-	w_iow  = 4U + ((mix >> 15) % 4U);
-	w_nice = 2U + ((mix >> 18) % 3U);
-	w_irq  = 2U + ((mix >> 21) % 2U);
-	w_sirq = (w_user + w_sys + w_iow + w_nice + w_irq < 100U)
-		 ? (100U - (w_user + w_sys + w_iow + w_nice + w_irq)) : 1U;
+	/* Guaranteed sum(w_user..w_irq) <= 97 so all 6 weights strictly sum to 100 */
+	w_user = 50U + ((mix >> 6) % 9U);
+	w_sys  = 22U + ((mix >> 11) % 7U);
+	w_iow  = 3U + ((mix >> 15) % 4U);
+	w_nice = 1U + ((mix >> 18) % 3U);
+	w_irq  = 1U + ((mix >> 21) % 2U);
+	w_sirq = 100U - (w_user + w_sys + w_iow + w_nice + w_irq);
 
-	a_user   = div64_u64(off_ns * (u64)act_pm * (u64)w_user, 100000ULL);
-	a_sys    = div64_u64(off_ns * (u64)act_pm * (u64)w_sys,  100000ULL);
-	a_iowait = div64_u64(off_ns * (u64)act_pm * (u64)w_iow,  100000ULL);
-	a_nice   = div64_u64(off_ns * (u64)act_pm * (u64)w_nice, 100000ULL);
-	a_irq    = div64_u64(off_ns * (u64)act_pm * (u64)w_irq,  100000ULL);
-	a_sirq   = div64_u64(off_ns * (u64)act_pm * (u64)w_sirq, 100000ULL);
+	a_user   = unit_ns * (u64)act_pm * (u64)w_user;
+	a_sys    = unit_ns * (u64)act_pm * (u64)w_sys;
+	a_iowait = unit_ns * (u64)act_pm * (u64)w_iow;
+	a_nice   = unit_ns * (u64)act_pm * (u64)w_nice;
+	a_irq    = unit_ns * (u64)act_pm * (u64)w_irq;
+	a_sirq   = unit_ns * (u64)act_pm * (u64)w_sirq;
 	used = a_user + a_sys + a_iowait + a_nice + a_irq + a_sirq;
 	a_idle = (off_ns > used) ? (off_ns - used) : 0ULL;
 
