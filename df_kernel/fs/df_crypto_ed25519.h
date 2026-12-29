@@ -7,6 +7,15 @@
 #include <linux/types.h>
 #include <linux/string.h>
 #include <linux/slab.h>
+#ifndef UINT32_C
+#define UINT32_C(x) (x##U)
+#endif
+#ifndef UINT64_C
+#define UINT64_C(x) (x##ULL)
+#endif
+#ifndef INT64_C
+#define INT64_C(x) (x##LL)
+#endif
 #else
 #include <stdint.h>
 #include <stddef.h>
