@@ -950,7 +950,7 @@ void df_apply_stat(const struct path *path, struct kstat *stat)
 /* ==================== v5.2 Nonlinear Battery Physics Model ==================== */
 /* Bit-identical to BatteryHooker.java & AppVpnHooks.java:
  * - Per-account non-24h cycle (14h..30h) + phase offset -> eliminates UTC 00:00 fleet jump
- * - 86% continuous discharge + 14% natural AC recharge (USB always offline, never USB charging)
+ * - Always Discharging (all charger supplies offline, no lightning bolt on host or managed apps)
  * - 11-point Li-ion OCV voltage curve + cell offset + internal resistance IR drop
  * - Multi-frequency dynamic current_now / smoother current_avg + load-coupled smooth temperature
  * - Sub-percent continuous charge_counter
@@ -958,10 +958,9 @@ void df_apply_stat(const struct path *path, struct kstat *stat)
 struct df_batt_state {
 	s32 lvl;         /* 15..99 (%) */
 	u32 lvl_x100;    /* 1500..9900 (0.01% resolution) */
-	s32 charging;    /* 0=Discharging, 1=AC Charging */
 	s32 ocv_mv;      /* open-circuit voltage (mV) */
 	s32 mv;          /* terminal voltage with IR drop (mV) */
-	s32 cur_now_ua;  /* instantaneous current (uA, <0 discharging, >0 AC charging) */
+	s32 cur_now_ua;  /* instantaneous current (uA, <0 discharging) */
 	s32 cur_avg_ua;  /* smoothed average current (uA) */
 	s32 temp_tenths; /* 0.1 deg C */
 	u64 charge_cnt;  /* sub-percent charge_counter (uAh) */
@@ -987,54 +986,22 @@ static void df_eval_battery(u32 seed, u64 now_sec, u64 full_uah, u64 design_uah,
 	u32 s0 = seed;
 	u32 s1 = (seed * 0x9E3779B1U) ^ 0x85EBCA6BU;
 	u32 s2 = (s1 * 0xC2B2AE35U) ^ (s1 >> 15);
-	u32 cycle_sec = 50400U + (s0 % 57601U); /* 14h .. 30h */
+	u32 cycle_sec = 50400U + (s0 % 57601U); /* 14h .. 30h non-UTC cycle */
 	u32 phase_sec = s1 % cycle_sec;
 	u32 pos = (u32)((now_sec + (u64)phase_sec) % (u64)cycle_sec);
-	u32 dis_sec = (cycle_sec * 86U) / 100U;
-	u32 chg_sec = cycle_sec - dis_sec;
 	u32 high_x100 = (78U + (s0 % 19U)) * 100U;       /* 78% .. 96% */
 	u32 low_x100 = (22U + ((s0 >> 8) % 16U)) * 100U; /* 22% .. 37% */
 	u32 span = high_x100 - low_x100;
 	u32 lvl_x100, idx, frac;
-	s32 charging, lvl, cur_now_ma, cur_avg_ma, cur_now_ua, cur_avg_ua;
+	s32 lvl, base_ma, w1, w2, w3, cur_now_ma, cur_avg_ma, cur_now_ua, cur_avg_ua;
 	s32 ocv, cell_off, r_mohm, ir_mv, mv, base_temp, drift_t, load_t, temp;
 
 	if (!full_uah)
 		full_uah = 5000000ULL;
 	if (!design_uah)
 		design_uah = full_uah;
-	if (!dis_sec)
-		dis_sec = 1U;
-	if (!chg_sec)
-		chg_sec = 1U;
 
-	if (pos < dis_sec) {
-		charging = 0;
-		lvl_x100 = high_x100 - (u32)div64_u64((u64)pos * (u64)span, (u64)dis_sec);
-	} else {
-		u32 cpos = pos - dis_sec;
-		u32 knee_t = (chg_sec * 70U) / 100U;
-		u32 knee_gain = (span * 82U) / 100U;
-		u32 gain;
-
-		charging = 1;
-		if (!knee_t)
-			knee_t = 1U;
-		if (cpos <= knee_t) {
-			gain = (u32)div64_u64((u64)cpos * (u64)knee_gain, (u64)knee_t);
-		} else {
-			u32 rem_t = chg_sec - knee_t;
-
-			if (!rem_t)
-				rem_t = 1U;
-			gain = knee_gain + (u32)div64_u64((u64)(cpos - knee_t) * (u64)(span - knee_gain),
-							  (u64)rem_t);
-		}
-		lvl_x100 = low_x100 + gain;
-		if (lvl_x100 > high_x100)
-			lvl_x100 = high_x100;
-	}
-
+	lvl_x100 = high_x100 - (u32)div64_u64((u64)pos * (u64)span, (u64)cycle_sec);
 	if (lvl_x100 < 1500U)
 		lvl_x100 = 1500U;
 	if (lvl_x100 > 9900U)
@@ -1045,44 +1012,23 @@ static void df_eval_battery(u32 seed, u64 now_sec, u64 full_uah, u64 design_uah,
 	if (lvl > 99)
 		lvl = 99;
 
-	if (!charging) {
-		s32 base_ma = 190 + (s32)(s2 % 170U);
-		s32 w1 = df_tri_wave(now_sec + (u64)(s1 & 0xFFU), 47U, 42);
-		s32 w2 = df_tri_wave(now_sec + (u64)((s1 >> 8) & 0xFFU), 193U, 65);
-		s32 w3 = df_tri_wave(now_sec + (u64)((s1 >> 16) & 0xFFU), 751U, 55);
+	base_ma = 190 + (s32)(s2 % 170U);
+	w1 = df_tri_wave(now_sec + (u64)(s1 & 0xFFU), 47U, 42);
+	w2 = df_tri_wave(now_sec + (u64)((s1 >> 8) & 0xFFU), 193U, 65);
+	w3 = df_tri_wave(now_sec + (u64)((s1 >> 16) & 0xFFU), 751U, 55);
 
-		cur_avg_ma = base_ma + w2 + w3;
-		if (cur_avg_ma < 105)
-			cur_avg_ma = 105;
-		if (cur_avg_ma > 620)
-			cur_avg_ma = 620;
-		cur_now_ma = cur_avg_ma + w1;
-		if (cur_now_ma < 95)
-			cur_now_ma = 95;
-		if (cur_now_ma > 680)
-			cur_now_ma = 680;
-		cur_now_ua = -(cur_now_ma * 1000 + (s32)((now_sec * 37ULL + (u64)s2) % 997ULL));
-		cur_avg_ua = -(cur_avg_ma * 1000 + (s32)((now_sec * 13ULL + (u64)s1) % 997ULL));
-	} else {
-		s32 cc_ma = 1150 + (s32)(s2 % 650U); /* 1150..1799 mA AC fast charge */
-		s32 w1 = df_tri_wave(now_sec + (u64)(s1 & 0xFFU), 53U, 35);
-		s32 w2 = df_tri_wave(now_sec + (u64)((s1 >> 8) & 0xFFU), 229U, 45);
-
-		if (lvl_x100 > 8000U) {
-			/* CV taper above 80% */
-			u32 over = lvl_x100 - 8000U;
-			u32 taper = (over > 1900U) ? 1900U : over;
-			cc_ma = cc_ma - (s32)div64_u64((u64)(cc_ma - 420) * (u64)taper, 1900ULL);
-		}
-		cur_avg_ma = cc_ma + w2;
-		if (cur_avg_ma < 320)
-			cur_avg_ma = 320;
-		cur_now_ma = cur_avg_ma + w1;
-		if (cur_now_ma < 280)
-			cur_now_ma = 280;
-		cur_now_ua = cur_now_ma * 1000 + (s32)((now_sec * 29ULL + (u64)s2) % 997ULL);
-		cur_avg_ua = cur_avg_ma * 1000 + (s32)((now_sec * 17ULL + (u64)s1) % 997ULL);
-	}
+	cur_avg_ma = base_ma + w2 + w3;
+	if (cur_avg_ma < 105)
+		cur_avg_ma = 105;
+	if (cur_avg_ma > 620)
+		cur_avg_ma = 620;
+	cur_now_ma = cur_avg_ma + w1;
+	if (cur_now_ma < 95)
+		cur_now_ma = 95;
+	if (cur_now_ma > 680)
+		cur_now_ma = 680;
+	cur_now_ua = -(cur_now_ma * 1000 + (s32)((now_sec * 37ULL + (u64)s2) % 997ULL));
+	cur_avg_ua = -(cur_avg_ma * 1000 + (s32)((now_sec * 13ULL + (u64)s1) % 997ULL));
 
 	idx = lvl_x100 / 1000U;
 	if (idx > 9U)
@@ -1102,15 +1048,9 @@ static void df_eval_battery(u32 seed, u64 now_sec, u64 full_uah, u64 design_uah,
 
 	base_temp = 262 + (s32)((s1 >> 16) % 58U); /* 26.2 .. 31.9 C */
 	drift_t = df_tri_wave(now_sec + (u64)(s2 & 0x3FFU), 1447U, 14);
-	if (!charging) {
-		load_t = (cur_avg_ma > 200) ? ((cur_avg_ma - 200) / 35) : 0;
-		if (load_t > 14)
-			load_t = 14;
-	} else {
-		load_t = 22 + (cur_avg_ma / 85);
-		if (load_t > 45)
-			load_t = 45;
-	}
+	load_t = (cur_avg_ma > 200) ? ((cur_avg_ma - 200) / 35) : 0;
+	if (load_t > 14)
+		load_t = 14;
 	temp = base_temp + drift_t + load_t;
 	if (temp < 235)
 		temp = 235;
@@ -1119,7 +1059,6 @@ static void df_eval_battery(u32 seed, u64 now_sec, u64 full_uah, u64 design_uah,
 
 	out->lvl = lvl;
 	out->lvl_x100 = lvl_x100;
-	out->charging = charging;
 	out->ocv_mv = ocv;
 	out->mv = mv;
 	out->cur_now_ua = cur_now_ua;
@@ -1136,7 +1075,6 @@ static bool df_kernfs_try_battery_show(struct seq_file *sf, const char *kpath)
 	const char *ps, *slash, *attr;
 	struct df_batt_state bs;
 	size_t slen;
-	bool is_ac_supply;
 
 	if (!READ_ONCE(g_battery_enabled) || !kpath)
 		return false;
@@ -1151,36 +1089,26 @@ static bool df_kernfs_try_battery_show(struct seq_file *sf, const char *kpath)
 	attr = slash + 1;
 	slen = (size_t)(slash - ps);
 
-	df_eval_battery(READ_ONCE(g_battery_seed),
-			(u64)ktime_get_real_seconds(),
-			READ_ONCE(g_battery_full_uah),
-			READ_ONCE(g_battery_design_uah),
-			&bs);
-
-	/* Charger supplies: USB/tcpm/wireless/dc ALWAYS offline; ac/mains online only in AC recharge phase */
+	/* All charger supplies (usb, ac, mains, wireless, gcpm, tcpm*, dc) stay offline */
 	if (!(slen == 7 && memcmp(ps, "battery", 7) == 0)) {
-		is_ac_supply = (slen == 2 && memcmp(ps, "ac", 2) == 0) ||
-			       (slen == 5 && memcmp(ps, "mains", 5) == 0);
-		if (strcmp(attr, "online") == 0) {
-			seq_puts(sf, (is_ac_supply && bs.charging) ? "1\n" : "0\n");
-			atomic64_inc(&g_hit_battery);
-			return true;
-		}
-		if (strcmp(attr, "current_max") == 0) {
-			seq_puts(sf, (is_ac_supply && bs.charging) ? "2000000\n" : "0\n");
-			atomic64_inc(&g_hit_battery);
-			return true;
-		}
-		if (strcmp(attr, "voltage_max") == 0) {
-			seq_puts(sf, (is_ac_supply && bs.charging) ? "9000000\n" : "0\n");
+		if (strcmp(attr, "online") == 0 ||
+		    strcmp(attr, "current_max") == 0 ||
+		    strcmp(attr, "voltage_max") == 0) {
+			seq_puts(sf, "0\n");
 			atomic64_inc(&g_hit_battery);
 			return true;
 		}
 		return false;
 	}
 
+	df_eval_battery(READ_ONCE(g_battery_seed),
+			(u64)ktime_get_real_seconds(),
+			READ_ONCE(g_battery_full_uah),
+			READ_ONCE(g_battery_design_uah),
+			&bs);
+
 	if (strcmp(attr, "status") == 0) {
-		seq_puts(sf, bs.charging ? "Charging\n" : "Discharging\n");
+		seq_puts(sf, "Discharging\n");
 	} else if (strcmp(attr, "capacity") == 0) {
 		seq_printf(sf, "%d\n", bs.lvl);
 	} else if (strcmp(attr, "capacity_level") == 0) {
