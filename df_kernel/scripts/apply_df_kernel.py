@@ -466,8 +466,153 @@ def patch_proc_stat(root: Path) -> list[str]:
         ),
         "df_adjust_btime_sec(",
     )
+    text = replace_in_function(
+        text,
+        rel,
+        "stat_possible_cpu_trim_scale",
+        "static int show_stat(struct seq_file *p, void *v)",
+        "\tfor_each_online_cpu(i) {",
+        (
+            "\tfor_each_possible_cpu(i) {\n"
+            "\t\tstruct kernel_cpustat kcpustat;\n"
+            "\t\tu64 *cpustat = kcpustat.cpustat;\n\n"
+            "\t\tkcpustat_cpu_fetch(&kcpustat, i);\n\n"
+            "\t\tuser\t\t+= cpustat[CPUTIME_USER];\n"
+            "\t\tnice\t\t+= cpustat[CPUTIME_NICE];\n"
+            "\t\tsystem\t\t+= cpustat[CPUTIME_SYSTEM];\n"
+            "\t\tidle\t\t+= get_idle_time(&kcpustat, i);\n"
+            "\t\tiowait\t\t+= get_iowait_time(&kcpustat, i);\n"
+            "\t\tirq\t\t+= cpustat[CPUTIME_IRQ];\n"
+            "\t\tsoftirq\t\t+= cpustat[CPUTIME_SOFTIRQ];"
+        ),
+        (
+            "\tfor_each_possible_cpu(i) {\n"
+            "\t\tstruct kernel_cpustat kcpustat;\n"
+            "\t\tu64 *cpustat = kcpustat.cpustat;\n"
+            "\t\tu64 c_user, c_nice, c_system, c_idle, c_iowait, c_irq, c_softirq;\n\n"
+            "\t\tif (df_stat_skip_cpu(i))\n"
+            "\t\t\tcontinue;\n\n"
+            "\t\tkcpustat_cpu_fetch(&kcpustat, i);\n\n"
+            "\t\tc_user\t\t= cpustat[CPUTIME_USER];\n"
+            "\t\tc_nice\t\t= cpustat[CPUTIME_NICE];\n"
+            "\t\tc_system\t= cpustat[CPUTIME_SYSTEM];\n"
+            "\t\tc_idle\t\t= get_idle_time(&kcpustat, i);\n"
+            "\t\tc_iowait\t= get_iowait_time(&kcpustat, i);\n"
+            "\t\tc_irq\t\t= cpustat[CPUTIME_IRQ];\n"
+            "\t\tc_softirq\t= cpustat[CPUTIME_SOFTIRQ];\n"
+            "\t\tdf_stat_add_cpu_offset(i, &c_user, &c_nice, &c_system,\n"
+            "\t\t\t\t       &c_idle, &c_iowait, &c_irq, &c_softirq);\n\n"
+            "\t\tuser\t\t+= c_user;\n"
+            "\t\tnice\t\t+= c_nice;\n"
+            "\t\tsystem\t\t+= c_system;\n"
+            "\t\tidle\t\t+= c_idle;\n"
+            "\t\tiowait\t\t+= c_iowait;\n"
+            "\t\tirq\t\t+= c_irq;\n"
+            "\t\tsoftirq\t\t+= c_softirq;"
+        ),
+        "df_stat_skip_cpu(i)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "stat_online_cpu_trim_scale",
+        "\tfor_each_online_cpu(i) {",
+        "\tseq_put_decimal_ull(p, \"intr \", (unsigned long long)sum);",
+        (
+            "\tfor_each_online_cpu(i) {\n"
+            "\t\tstruct kernel_cpustat kcpustat;\n"
+            "\t\tu64 *cpustat = kcpustat.cpustat;\n\n"
+            "\t\tkcpustat_cpu_fetch(&kcpustat, i);\n\n"
+            "\t\t/* Copy values here to work around gcc-2.95.3, gcc-2.96 */\n"
+            "\t\tuser\t\t= cpustat[CPUTIME_USER];\n"
+            "\t\tnice\t\t= cpustat[CPUTIME_NICE];\n"
+            "\t\tsystem\t\t= cpustat[CPUTIME_SYSTEM];\n"
+            "\t\tidle\t\t= get_idle_time(&kcpustat, i);\n"
+            "\t\tiowait\t\t= get_iowait_time(&kcpustat, i);\n"
+            "\t\tirq\t\t= cpustat[CPUTIME_IRQ];\n"
+            "\t\tsoftirq\t\t= cpustat[CPUTIME_SOFTIRQ];\n"
+            "\t\tsteal\t\t= cpustat[CPUTIME_STEAL];\n"
+            "\t\tguest\t\t= cpustat[CPUTIME_GUEST];\n"
+            "\t\tguest_nice\t= cpustat[CPUTIME_GUEST_NICE];\n"
+            "\t\tseq_printf(p, \"cpu%d\", i);"
+        ),
+        (
+            "\tfor_each_online_cpu(i) {\n"
+            "\t\tstruct kernel_cpustat kcpustat;\n"
+            "\t\tu64 *cpustat = kcpustat.cpustat;\n\n"
+            "\t\tif (df_stat_skip_cpu(i))\n"
+            "\t\t\tcontinue;\n\n"
+            "\t\tkcpustat_cpu_fetch(&kcpustat, i);\n\n"
+            "\t\t/* Copy values here to work around gcc-2.95.3, gcc-2.96 */\n"
+            "\t\tuser\t\t= cpustat[CPUTIME_USER];\n"
+            "\t\tnice\t\t= cpustat[CPUTIME_NICE];\n"
+            "\t\tsystem\t\t= cpustat[CPUTIME_SYSTEM];\n"
+            "\t\tidle\t\t= get_idle_time(&kcpustat, i);\n"
+            "\t\tiowait\t\t= get_iowait_time(&kcpustat, i);\n"
+            "\t\tirq\t\t= cpustat[CPUTIME_IRQ];\n"
+            "\t\tsoftirq\t\t= cpustat[CPUTIME_SOFTIRQ];\n"
+            "\t\tsteal\t\t= cpustat[CPUTIME_STEAL];\n"
+            "\t\tguest\t\t= cpustat[CPUTIME_GUEST];\n"
+            "\t\tguest_nice\t= cpustat[CPUTIME_GUEST_NICE];\n"
+            "\t\tdf_stat_add_cpu_offset(i, &user, &nice, &system,\n"
+            "\t\t\t\t       &idle, &iowait, &irq, &softirq);\n"
+            "\t\tseq_printf(p, \"cpu%d\", i);"
+        ),
+        "df_stat_skip_cpu(i)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "stat_counters_scale",
+        "static int show_stat(struct seq_file *p, void *v)",
+        "static int stat_open(",
+        (
+            "\tseq_put_decimal_ull(p, \"intr \", (unsigned long long)sum);\n\n"
+            "\tshow_all_irqs(p);\n\n"
+            "\tseq_printf(p,\n"
+            "\t\t\"\\nctxt %llu\\n\"\n"
+            "\t\t\"btime %llu\\n\"\n"
+            "\t\t\"processes %lu\\n\"\n"
+            "\t\t\"procs_running %u\\n\"\n"
+            "\t\t\"procs_blocked %u\\n\",\n"
+            "\t\tnr_context_switches(),\n"
+            "\t\t(unsigned long long)boottime.tv_sec,\n"
+            "\t\ttotal_forks,\n"
+            "\t\tnr_running(),\n"
+            "\t\tnr_iowait());"
+        ),
+        (
+            "\t{\n"
+            "\t\tu64 df_ctxt = nr_context_switches();\n"
+            "\t\tunsigned long df_forks = total_forks;\n\n"
+            "\t\tdf_stat_adjust_counters(&sum, &df_ctxt, &df_forks,\n"
+            "\t\t\t\t\t&sum_softirq, per_softirq_sums,\n"
+            "\t\t\t\t\tNR_SOFTIRQS);\n\n"
+            "\t\tseq_put_decimal_ull(p, \"intr \", (unsigned long long)sum);\n\n"
+            "\t\tshow_all_irqs(p);\n\n"
+            "\t\tseq_printf(p,\n"
+            "\t\t\t\"\\nctxt %llu\\n\"\n"
+            "\t\t\t\"btime %llu\\n\"\n"
+            "\t\t\t\"processes %lu\\n\"\n"
+            "\t\t\t\"procs_running %u\\n\"\n"
+            "\t\t\t\"procs_blocked %u\\n\",\n"
+            "\t\t\tdf_ctxt,\n"
+            "\t\t\t(unsigned long long)boottime.tv_sec,\n"
+            "\t\t\tdf_forks,\n"
+            "\t\t\tnr_running(),\n"
+            "\t\t\tnr_iowait());\n"
+            "\t}"
+        ),
+        "df_stat_adjust_counters(",
+    )
     write_unix(p, text)
-    return ["include", "stat_btime_align"]
+    return [
+        "include",
+        "stat_btime_align",
+        "stat_possible_cpu_trim_scale",
+        "stat_online_cpu_trim_scale",
+        "stat_counters_scale",
+    ]
 
 
 def patch_proc_array(root: Path) -> list[str]:
@@ -1340,6 +1485,13 @@ def patch_kallsyms(root: Path) -> list[str]:
         "df_proc_bootconfig_show",
         "df_proc_text_blob_show",
         "df_adjust_",
+        "df_idle_",
+        "df_stat_",
+        "df_biject",
+        "df_tri_wave",
+        "df_eval_",
+        "df_batt_",
+        "sirq_w",
         "df_fill_boot_id",
         "df_has_blob_for_current",
         "df_seq_",

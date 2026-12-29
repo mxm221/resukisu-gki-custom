@@ -16,6 +16,7 @@
 #include <linux/kernel.h>
 #include <linux/kernfs.h>
 #include <linux/ktime.h>
+#include <linux/limits.h>
 #include <linux/magic.h>
 #include <linux/math64.h>
 #include <linux/mm.h>
@@ -361,7 +362,15 @@ bool df_proc_version_show(struct seq_file *m)
 	return handled;
 }
 
-/* ==================== time / uptime / btime ==================== */
+/* ==================== time / uptime / btime / /proc/stat ==================== */
+
+static u32 df_idle_ratio_pct(void)
+{
+	u32 mix = READ_ONCE(g_anti_homo_ino_salt) ^ READ_ONCE(g_battery_seed);
+
+	/* Per-account realistic idle ratio in [76%, 93%] (replaces fixed 85%) */
+	return 76U + (mix % 18U);
+}
 
 void df_adjust_uptime(struct timespec64 *uptime, struct timespec64 *idle)
 {
@@ -377,10 +386,12 @@ void df_adjust_uptime(struct timespec64 *uptime, struct timespec64 *idle)
 	uptime->tv_sec += off;
 	if (idle) {
 		u32 cores = READ_ONCE(g_target_cpu_cores);
+		u32 idle_pct = df_idle_ratio_pct();
+
 		if (!cores)
 			cores = num_possible_cpus();
-		/* Keep idle time consistent with multi-core uptime */
-		idle->tv_sec += (off * (s64)cores * 85LL) / 100LL;
+		/* Keep idle time consistent with multi-core uptime and per-account idle ratio */
+		idle->tv_sec += (off * (s64)cores * (s64)idle_pct) / 100LL;
 	}
 }
 
@@ -407,6 +418,133 @@ u64 df_adjust_btime_sec(u64 btime_sec)
 	if (off > 0 && btime_sec > (u64)off)
 		return btime_sec - (u64)off;
 	return btime_sec;
+}
+
+bool df_stat_skip_cpu(unsigned int cpu)
+{
+	u32 cores;
+
+	if (!df_is_target_uid_current())
+		return false;
+	cores = READ_ONCE(g_target_cpu_cores);
+	return cores > 0U && cpu >= cores;
+}
+
+void df_stat_add_cpu_offset(unsigned int cpu, u64 *user, u64 *nice, u64 *system,
+			    u64 *idle, u64 *iowait, u64 *irq, u64 *softirq)
+{
+	s64 off;
+	u64 off_ns, a_user, a_nice, a_sys, a_iowait, a_irq, a_sirq, a_idle, used;
+	u32 mix, idle_pm, act_pm, w_user, w_sys, w_iow, w_nice, w_irq, w_sirq;
+	s32 jitter;
+
+	if (!df_is_target_uid_current())
+		return;
+	off = READ_ONCE(g_uptime_offset_sec);
+	if (off <= 0)
+		return;
+	if (off > 315360000LL)
+		off = 315360000LL;
+
+	off_ns = (u64)off * (u64)NSEC_PER_SEC;
+	mix = READ_ONCE(g_anti_homo_ino_salt) ^ READ_ONCE(g_battery_seed) ^
+	      ((cpu + 1U) * 2654435761U);
+	jitter = (s32)(mix % 41U) - 20;
+	/* Little/boot cores (cpu0..3) slightly busier than big cores */
+	if (cpu == 0U)
+		jitter -= 18;
+	else if (cpu >= 4U)
+		jitter += 12;
+
+	idle_pm = (u32)((s32)(df_idle_ratio_pct() * 10U) + jitter);
+	if (idle_pm < 700U)
+		idle_pm = 700U;
+	if (idle_pm > 955U)
+		idle_pm = 955U;
+	act_pm = 1000U - idle_pm;
+
+	w_user = 54U + ((mix >> 6) % 10U);
+	w_sys  = 25U + ((mix >> 11) % 7U);
+	w_iow  = 4U + ((mix >> 15) % 4U);
+	w_nice = 2U + ((mix >> 18) % 3U);
+	w_irq  = 2U + ((mix >> 21) % 2U);
+	w_sirq = (w_user + w_sys + w_iow + w_nice + w_irq < 100U)
+		 ? (100U - (w_user + w_sys + w_iow + w_nice + w_irq)) : 1U;
+
+	a_user   = div64_u64(off_ns * (u64)act_pm * (u64)w_user, 100000ULL);
+	a_sys    = div64_u64(off_ns * (u64)act_pm * (u64)w_sys,  100000ULL);
+	a_iowait = div64_u64(off_ns * (u64)act_pm * (u64)w_iow,  100000ULL);
+	a_nice   = div64_u64(off_ns * (u64)act_pm * (u64)w_nice, 100000ULL);
+	a_irq    = div64_u64(off_ns * (u64)act_pm * (u64)w_irq,  100000ULL);
+	a_sirq   = div64_u64(off_ns * (u64)act_pm * (u64)w_sirq, 100000ULL);
+	used = a_user + a_sys + a_iowait + a_nice + a_irq + a_sirq;
+	a_idle = (off_ns > used) ? (off_ns - used) : 0ULL;
+
+	if (user)
+		*user += a_user;
+	if (nice)
+		*nice += a_nice;
+	if (system)
+		*system += a_sys;
+	if (idle)
+		*idle += a_idle;
+	if (iowait)
+		*iowait += a_iowait;
+	if (irq)
+		*irq += a_irq;
+	if (softirq)
+		*softirq += a_sirq;
+}
+
+void df_stat_adjust_counters(u64 *sum_intr, u64 *ctxt, unsigned long *forks,
+			     u64 *sum_softirq, unsigned int *per_softirq,
+			     unsigned int nr_softirqs)
+{
+	s64 off;
+	u32 cores, mix, i;
+	u64 base_sirq, add_tot = 0ULL;
+	/* Typical Android softirq distribution across 10 slots (TIMER, SCHED, RCU, NET_RX dominate) */
+	static const u8 sirq_w[10] = { 1, 34, 2, 14, 1, 1, 4, 23, 2, 18 };
+
+	if (!df_is_target_uid_current())
+		return;
+	off = READ_ONCE(g_uptime_offset_sec);
+	if (off <= 0)
+		return;
+	if (off > 315360000LL)
+		off = 315360000LL;
+
+	cores = READ_ONCE(g_target_cpu_cores);
+	if (!cores)
+		cores = num_possible_cpus();
+	if (!cores)
+		cores = 8U;
+
+	mix = READ_ONCE(g_anti_homo_ino_salt) ^ (READ_ONCE(g_battery_seed) * 0x9E3779B1U);
+
+	if (sum_intr)
+		*sum_intr += (u64)off * (u64)cores * (45ULL + (u64)(mix % 50U));
+	if (ctxt)
+		*ctxt += (u64)off * (u64)cores * (120ULL + (u64)((mix >> 8) % 140U));
+	if (forks)
+		*forks += (unsigned long)div64_u64((u64)off * (2ULL + (u64)((mix >> 16) % 4U)), 3ULL);
+
+	if (sum_softirq && per_softirq && nr_softirqs > 0U) {
+		base_sirq = (u64)off * (u64)cores * (18ULL + (u64)((mix >> 20) % 24U));
+		/* Clamp per-slot delta so 32-bit unsigned int per_softirq_sums never wraps */
+		if (base_sirq > 1800000000ULL)
+			base_sirq = 1800000000ULL;
+		for (i = 0U; i < nr_softirqs && i < 10U; i++) {
+			u64 part = div64_u64(base_sirq * (u64)sirq_w[i], 100ULL);
+			u32 room = 0xFFFFFFFFU - per_softirq[i];
+			u32 add = (part > (u64)room) ? room : (u32)part;
+
+			per_softirq[i] += add;
+			add_tot += (u64)add;
+		}
+		*sum_softirq += add_tot;
+	}
+	atomic64_inc(&g_hit_proc);
 }
 
 /* ==================== sysinfo / statfs / boot_id ==================== */
@@ -444,29 +582,58 @@ void df_apply_sysinfo(struct sysinfo *info)
 	}
 }
 
+static bool df_is_stable_fs_magic(unsigned long magic);
+static u32 df_biject32(u32 x, u32 salt);
+
 void df_apply_statfs(struct dentry *dentry, struct kstatfs *buf)
 {
 	u64 total_b, avail_b, reserve_b, bsize;
 	long magic;
+	bool touched = false;
 
 	if (!dentry || !buf || !df_is_target_uid_current())
 		return;
 
+	/* Deterministic per-account f_fsid mixing (active even when storage passthrough is used) */
+	if (READ_ONCE(g_anti_homo_enabled) && df_is_stable_fs_magic((unsigned long)buf->f_type)) {
+		u32 salt = READ_ONCE(g_anti_homo_ino_salt);
+
+		if (salt) {
+			u32 v0 = (u32)buf->f_fsid.val[0];
+			u32 v1 = (u32)buf->f_fsid.val[1];
+			u32 m0 = df_biject32(v0 ^ (u32)buf->f_type, salt);
+			u32 m1 = df_biject32(v1 ^ m0, salt ^ 0xA5A55A5AU);
+
+			buf->f_fsid.val[0] = (int)m0;
+			buf->f_fsid.val[1] = (int)m1;
+			touched = true;
+		}
+	}
+
 	total_b = READ_ONCE(g_storage_total_bytes);
 	avail_b = READ_ONCE(g_storage_avail_bytes);
 	reserve_b = READ_ONCE(g_storage_reserve_bytes);
-	if (!total_b && !avail_b)
+	if (!total_b && !avail_b) {
+		if (touched)
+			atomic64_inc(&g_hit_statfs);
 		return;
+	}
 
 	magic = buf->f_type;
 	if (magic != F2FS_SUPER_MAGIC && magic != EXT4_SUPER_MAGIC &&
-	    magic != FUSE_SUPER_MAGIC && magic != SDCARDFS_SUPER_MAGIC)
+	    magic != FUSE_SUPER_MAGIC && magic != SDCARDFS_SUPER_MAGIC) {
+		if (touched)
+			atomic64_inc(&g_hit_statfs);
 		return;
+	}
 
 	bsize = buf->f_bsize ? (u64)buf->f_bsize : 4096ULL;
 	/* Only scale large user-data partitions (>= 8 GiB) */
-	if (buf->f_blocks < div64_u64(8ULL << 30, bsize))
+	if (buf->f_blocks < div64_u64(8ULL << 30, bsize)) {
+		if (touched)
+			atomic64_inc(&g_hit_statfs);
 		return;
+	}
 
 	if (total_b > 0)
 		buf->f_blocks = div64_u64(total_b, bsize);
@@ -662,10 +829,27 @@ static bool df_is_stable_fs_magic(unsigned long magic)
 	       magic == SDCARDFS_SUPER_MAGIC;
 }
 
+/* Keyed 32-bit bijective permutation (invertible ARX/odd-mul composition) */
+static u32 df_biject32(u32 x, u32 salt)
+{
+	u32 k1 = salt ^ 0x9E3779B9U;
+	u32 k2 = (salt * 0x85EBCA6BU) ^ 0xC2B2AE35U;
+	u32 m1 = ((salt ^ 0x45D9F3BU) << 1) | 1U;
+	u32 m2 = (((salt >> 7) ^ 0x165667B1U) << 1) | 1U;
+
+	x ^= k1;
+	x *= m1;
+	x ^= x >> 16;
+	x *= m2;
+	x ^= x >> 15;
+	x += k2;
+	return x;
+}
+
 static u64 df_perturb_ino_raw(struct inode *inode, u64 orig_ino)
 {
-	u32 salt;
-	u64 delta;
+	u32 salt, lo, v, guard;
+	u64 hi;
 
 	if (!inode || !inode->i_sb || orig_ino < 16ULL)
 		return orig_ino;
@@ -678,8 +862,22 @@ static u64 df_perturb_ino_raw(struct inode *inode, u64 orig_ino)
 	salt = READ_ONCE(g_anti_homo_ino_salt);
 	if (!salt)
 		return orig_ino;
-	delta = (u64)(salt & 0x000FFFFFU) + 17ULL;
-	return orig_ino + delta;
+
+	hi = orig_ino & ~0xFFFFFFFFULL;
+	lo = (u32)(orig_ino & 0xFFFFFFFFULL);
+	if (hi == 0ULL) {
+		/* Cycle-walking bijection on [16 .. 2^32-1]: zero collisions, non-linear delta */
+		v = lo;
+		for (guard = 0U; guard < 32U; guard++) {
+			v = df_biject32(v, salt);
+			if (v >= 16U)
+				break;
+		}
+		if (v < 16U)
+			v += 16U;
+		return (u64)v;
+	}
+	return hi | (u64)df_biject32(lo, salt);
 }
 
 unsigned long df_map_vma_ino(struct file *file, unsigned long orig_ino)
@@ -704,9 +902,11 @@ static void df_shift_ts(struct timespec64 *ts, s64 now_sec, s64 red_sec, u32 nse
 void df_apply_stat(const struct path *path, struct kstat *stat)
 {
 	struct inode *inode;
+	unsigned long magic;
 	u32 red_base, nsec_salt;
 	s64 now_sec, red_sec;
 	u32 nsec_mix;
+	bool skip_ts;
 
 	if (!path || !path->dentry || !stat ||
 	    !READ_ONCE(g_anti_homo_enabled) || !df_is_target_uid_current())
@@ -721,9 +921,18 @@ void df_apply_stat(const struct path *path, struct kstat *stat)
 
 	stat->ino = df_perturb_ino_raw(inode, stat->ino);
 
+	/* Partition-semantic timestamps:
+	 * 1) Never time-shift files owned by the current managed UID (eliminates sandbox 1-hour time-travel).
+	 * 2) Never time-shift FUSE/sdcardfs external media (already given realistic per-account causal mtimes).
+	 */
+	magic = inode->i_sb->s_magic;
+	skip_ts = uid_eq(inode->i_uid, current_uid()) ||
+		  magic == FUSE_SUPER_MAGIC ||
+		  magic == SDCARDFS_SUPER_MAGIC;
+
 	red_base = READ_ONCE(g_anti_homo_time_reduce_sec);
 	nsec_salt = READ_ONCE(g_anti_homo_time_nsec_salt);
-	if (red_base > 0) {
+	if (!skip_ts && red_base > 0U) {
 		now_sec = (s64)ktime_get_real_seconds();
 		if (now_sec > 1700000000LL) {
 			red_sec = (s64)red_base + (s64)((inode->i_ino ^ nsec_salt) & 0x3FFU);
@@ -731,18 +940,203 @@ void df_apply_stat(const struct path *path, struct kstat *stat)
 			df_shift_ts(&stat->mtime, now_sec, red_sec, nsec_mix);
 			df_shift_ts(&stat->ctime, now_sec, red_sec, nsec_mix);
 			df_shift_ts(&stat->atime, now_sec, red_sec, nsec_mix);
+			if (stat->ctime.tv_sec < stat->mtime.tv_sec)
+				stat->ctime = stat->mtime;
 		}
 	}
 	atomic64_inc(&g_hit_stat);
 }
 
-/* Dynamic Ring-0 battery sysfs matching BatteryHooker.java exact formula & UTC wall-clock */
+/* ==================== v5.2 Nonlinear Battery Physics Model ==================== */
+/* Bit-identical to BatteryHooker.java & AppVpnHooks.java:
+ * - Per-account non-24h cycle (14h..30h) + phase offset -> eliminates UTC 00:00 fleet jump
+ * - 86% continuous discharge + 14% natural AC recharge (USB always offline, never USB charging)
+ * - 11-point Li-ion OCV voltage curve + cell offset + internal resistance IR drop
+ * - Multi-frequency dynamic current_now / smoother current_avg + load-coupled smooth temperature
+ * - Sub-percent continuous charge_counter
+ */
+struct df_batt_state {
+	s32 lvl;         /* 15..99 (%) */
+	u32 lvl_x100;    /* 1500..9900 (0.01% resolution) */
+	s32 charging;    /* 0=Discharging, 1=AC Charging */
+	s32 ocv_mv;      /* open-circuit voltage (mV) */
+	s32 mv;          /* terminal voltage with IR drop (mV) */
+	s32 cur_now_ua;  /* instantaneous current (uA, <0 discharging, >0 AC charging) */
+	s32 cur_avg_ua;  /* smoothed average current (uA) */
+	s32 temp_tenths; /* 0.1 deg C */
+	u64 charge_cnt;  /* sub-percent charge_counter (uAh) */
+	u64 full_uah;
+	u64 design_uah;
+};
+
+static s32 df_tri_wave(u64 t, u32 period, s32 amp)
+{
+	u32 half = period / 2U;
+	u32 ph = (u32)(t % (u64)period);
+	s32 dist = (ph <= half) ? (s32)ph : (s32)(period - ph);
+
+	return ((dist * 2 - (s32)half) * amp) / (s32)half;
+}
+
+static void df_eval_battery(u32 seed, u64 now_sec, u64 full_uah, u64 design_uah,
+			    struct df_batt_state *out)
+{
+	static const s32 df_batt_ocv_mv[11] = {
+		3420, 3620, 3710, 3765, 3810, 3860, 3930, 4020, 4120, 4250, 4385
+	};
+	u32 s0 = seed;
+	u32 s1 = (seed * 0x9E3779B1U) ^ 0x85EBCA6BU;
+	u32 s2 = (s1 * 0xC2B2AE35U) ^ (s1 >> 15);
+	u32 cycle_sec = 50400U + (s0 % 57601U); /* 14h .. 30h */
+	u32 phase_sec = s1 % cycle_sec;
+	u32 pos = (u32)((now_sec + (u64)phase_sec) % (u64)cycle_sec);
+	u32 dis_sec = (cycle_sec * 86U) / 100U;
+	u32 chg_sec = cycle_sec - dis_sec;
+	u32 high_x100 = (78U + (s0 % 19U)) * 100U;       /* 78% .. 96% */
+	u32 low_x100 = (22U + ((s0 >> 8) % 16U)) * 100U; /* 22% .. 37% */
+	u32 span = high_x100 - low_x100;
+	u32 lvl_x100, idx, frac;
+	s32 charging, lvl, cur_now_ma, cur_avg_ma, cur_now_ua, cur_avg_ua;
+	s32 ocv, cell_off, r_mohm, ir_mv, mv, base_temp, drift_t, load_t, temp;
+
+	if (!full_uah)
+		full_uah = 5000000ULL;
+	if (!design_uah)
+		design_uah = full_uah;
+	if (!dis_sec)
+		dis_sec = 1U;
+	if (!chg_sec)
+		chg_sec = 1U;
+
+	if (pos < dis_sec) {
+		charging = 0;
+		lvl_x100 = high_x100 - (u32)div64_u64((u64)pos * (u64)span, (u64)dis_sec);
+	} else {
+		u32 cpos = pos - dis_sec;
+		u32 knee_t = (chg_sec * 70U) / 100U;
+		u32 knee_gain = (span * 82U) / 100U;
+		u32 gain;
+
+		charging = 1;
+		if (!knee_t)
+			knee_t = 1U;
+		if (cpos <= knee_t) {
+			gain = (u32)div64_u64((u64)cpos * (u64)knee_gain, (u64)knee_t);
+		} else {
+			u32 rem_t = chg_sec - knee_t;
+
+			if (!rem_t)
+				rem_t = 1U;
+			gain = knee_gain + (u32)div64_u64((u64)(cpos - knee_t) * (u64)(span - knee_gain),
+							  (u64)rem_t);
+		}
+		lvl_x100 = low_x100 + gain;
+		if (lvl_x100 > high_x100)
+			lvl_x100 = high_x100;
+	}
+
+	if (lvl_x100 < 1500U)
+		lvl_x100 = 1500U;
+	if (lvl_x100 > 9900U)
+		lvl_x100 = 9900U;
+	lvl = (s32)((lvl_x100 + 50U) / 100U);
+	if (lvl < 15)
+		lvl = 15;
+	if (lvl > 99)
+		lvl = 99;
+
+	if (!charging) {
+		s32 base_ma = 190 + (s32)(s2 % 170U);
+		s32 w1 = df_tri_wave(now_sec + (u64)(s1 & 0xFFU), 47U, 42);
+		s32 w2 = df_tri_wave(now_sec + (u64)((s1 >> 8) & 0xFFU), 193U, 65);
+		s32 w3 = df_tri_wave(now_sec + (u64)((s1 >> 16) & 0xFFU), 751U, 55);
+
+		cur_avg_ma = base_ma + w2 + w3;
+		if (cur_avg_ma < 105)
+			cur_avg_ma = 105;
+		if (cur_avg_ma > 620)
+			cur_avg_ma = 620;
+		cur_now_ma = cur_avg_ma + w1;
+		if (cur_now_ma < 95)
+			cur_now_ma = 95;
+		if (cur_now_ma > 680)
+			cur_now_ma = 680;
+		cur_now_ua = -(cur_now_ma * 1000 + (s32)((now_sec * 37ULL + (u64)s2) % 997ULL));
+		cur_avg_ua = -(cur_avg_ma * 1000 + (s32)((now_sec * 13ULL + (u64)s1) % 997ULL));
+	} else {
+		s32 cc_ma = 1150 + (s32)(s2 % 650U); /* 1150..1799 mA AC fast charge */
+		s32 w1 = df_tri_wave(now_sec + (u64)(s1 & 0xFFU), 53U, 35);
+		s32 w2 = df_tri_wave(now_sec + (u64)((s1 >> 8) & 0xFFU), 229U, 45);
+
+		if (lvl_x100 > 8000U) {
+			/* CV taper above 80% */
+			u32 over = lvl_x100 - 8000U;
+			u32 taper = (over > 1900U) ? 1900U : over;
+			cc_ma = cc_ma - (s32)div64_u64((u64)(cc_ma - 420) * (u64)taper, 1900ULL);
+		}
+		cur_avg_ma = cc_ma + w2;
+		if (cur_avg_ma < 320)
+			cur_avg_ma = 320;
+		cur_now_ma = cur_avg_ma + w1;
+		if (cur_now_ma < 280)
+			cur_now_ma = 280;
+		cur_now_ua = cur_now_ma * 1000 + (s32)((now_sec * 29ULL + (u64)s2) % 997ULL);
+		cur_avg_ua = cur_avg_ma * 1000 + (s32)((now_sec * 17ULL + (u64)s1) % 997ULL);
+	}
+
+	idx = lvl_x100 / 1000U;
+	if (idx > 9U)
+		idx = 9U;
+	frac = lvl_x100 - idx * 1000U;
+	ocv = df_batt_ocv_mv[idx] +
+	      ((df_batt_ocv_mv[idx + 1U] - df_batt_ocv_mv[idx]) * (s32)frac) / 1000;
+	cell_off = (s32)((s2 >> 12) % 49U) - 24;
+	ocv += cell_off;
+	r_mohm = 65 + (s32)((s2 >> 20) % 45U);
+	ir_mv = ((cur_now_ua / 1000) * r_mohm) / 1000;
+	mv = ocv + ir_mv;
+	if (mv < 3400)
+		mv = 3400;
+	if (mv > 4440)
+		mv = 4440;
+
+	base_temp = 262 + (s32)((s1 >> 16) % 58U); /* 26.2 .. 31.9 C */
+	drift_t = df_tri_wave(now_sec + (u64)(s2 & 0x3FFU), 1447U, 14);
+	if (!charging) {
+		load_t = (cur_avg_ma > 200) ? ((cur_avg_ma - 200) / 35) : 0;
+		if (load_t > 14)
+			load_t = 14;
+	} else {
+		load_t = 22 + (cur_avg_ma / 85);
+		if (load_t > 45)
+			load_t = 45;
+	}
+	temp = base_temp + drift_t + load_t;
+	if (temp < 235)
+		temp = 235;
+	if (temp > 395)
+		temp = 395;
+
+	out->lvl = lvl;
+	out->lvl_x100 = lvl_x100;
+	out->charging = charging;
+	out->ocv_mv = ocv;
+	out->mv = mv;
+	out->cur_now_ua = cur_now_ua;
+	out->cur_avg_ua = cur_avg_ua;
+	out->temp_tenths = temp;
+	out->full_uah = full_uah;
+	out->design_uah = design_uah;
+	out->charge_cnt = div64_u64(full_uah * (u64)lvl_x100, 10000ULL);
+}
+
+/* Dynamic Ring-0 battery sysfs matching BatteryHooker.java & AppVpnHooks.java v5.2 formula */
 static bool df_kernfs_try_battery_show(struct seq_file *sf, const char *kpath)
 {
 	const char *ps, *slash, *attr;
-	u32 seed, base_lvl, floor_lvl, sec_of_day;
-	s32 lvl, temp_tenths, temp_now, cur_ua, mv;
-	u64 now_sec, full_uah, design_uah, charge_cnt;
+	struct df_batt_state bs;
+	size_t slen;
+	bool is_ac_supply;
 
 	if (!READ_ONCE(g_battery_enabled) || !kpath)
 		return false;
@@ -755,60 +1149,58 @@ static bool df_kernfs_try_battery_show(struct seq_file *sf, const char *kpath)
 	if (!slash || !slash[1] || strchr(slash + 1, '/'))
 		return false;
 	attr = slash + 1;
+	slen = (size_t)(slash - ps);
 
-	/* Charger supplies (usb, ac, wireless, gcpm, tcpm*, dc): report offline while discharging */
-	if (!((slash - ps) == 7 && memcmp(ps, "battery", 7) == 0)) {
+	df_eval_battery(READ_ONCE(g_battery_seed),
+			(u64)ktime_get_real_seconds(),
+			READ_ONCE(g_battery_full_uah),
+			READ_ONCE(g_battery_design_uah),
+			&bs);
+
+	/* Charger supplies: USB/tcpm/wireless/dc ALWAYS offline; ac/mains online only in AC recharge phase */
+	if (!(slen == 7 && memcmp(ps, "battery", 7) == 0)) {
+		is_ac_supply = (slen == 2 && memcmp(ps, "ac", 2) == 0) ||
+			       (slen == 5 && memcmp(ps, "mains", 5) == 0);
 		if (strcmp(attr, "online") == 0) {
-			seq_puts(sf, "0\n");
+			seq_puts(sf, (is_ac_supply && bs.charging) ? "1\n" : "0\n");
 			atomic64_inc(&g_hit_battery);
 			return true;
 		}
-		if (strcmp(attr, "current_max") == 0 || strcmp(attr, "voltage_max") == 0) {
-			seq_puts(sf, "0\n");
+		if (strcmp(attr, "current_max") == 0) {
+			seq_puts(sf, (is_ac_supply && bs.charging) ? "2000000\n" : "0\n");
+			atomic64_inc(&g_hit_battery);
+			return true;
+		}
+		if (strcmp(attr, "voltage_max") == 0) {
+			seq_puts(sf, (is_ac_supply && bs.charging) ? "9000000\n" : "0\n");
 			atomic64_inc(&g_hit_battery);
 			return true;
 		}
 		return false;
 	}
 
-	seed = READ_ONCE(g_battery_seed);
-	base_lvl = 42U + ((seed & 0x7fffffffU) % 48U);
-	floor_lvl = 25U + (seed & 7U);
-	temp_tenths = 250 + (s32)(((seed >> 8) & 0x7fffffffU) % 80U);
-	cur_ua = -(180000 + (s32)(((seed >> 16) & 0x7fffffffU) % 160000U));
-	now_sec = (u64)ktime_get_real_seconds();
-	sec_of_day = (u32)(now_sec % 86400ULL);
-	lvl = (s32)base_lvl - (s32)(sec_of_day / 1320U);
-	if (lvl < (s32)floor_lvl)
-		lvl = (s32)floor_lvl;
-	mv = 3350 + lvl * 10;
-	temp_now = temp_tenths + (s32)((now_sec / 300ULL) % 5ULL) - 2;
-	full_uah = READ_ONCE(g_battery_full_uah);
-	if (!full_uah)
-		full_uah = 5000000ULL;
-	design_uah = READ_ONCE(g_battery_design_uah);
-	if (!design_uah)
-		design_uah = full_uah;
-	charge_cnt = div64_u64(full_uah * (u64)lvl, 100ULL);
-
 	if (strcmp(attr, "status") == 0) {
-		seq_puts(sf, "Discharging\n");
+		seq_puts(sf, bs.charging ? "Charging\n" : "Discharging\n");
 	} else if (strcmp(attr, "capacity") == 0) {
-		seq_printf(sf, "%d\n", lvl);
+		seq_printf(sf, "%d\n", bs.lvl);
 	} else if (strcmp(attr, "capacity_level") == 0) {
-		seq_puts(sf, lvl >= 95 ? "Full\n" : lvl >= 80 ? "High\n" : lvl >= 15 ? "Normal\n" : "Low\n");
-	} else if (strcmp(attr, "voltage_now") == 0 || strcmp(attr, "voltage_ocv") == 0) {
-		seq_printf(sf, "%d\n", mv * 1000);
-	} else if (strcmp(attr, "current_now") == 0 || strcmp(attr, "current_avg") == 0) {
-		seq_printf(sf, "%d\n", cur_ua);
+		seq_puts(sf, bs.lvl >= 95 ? "Full\n" : bs.lvl >= 80 ? "High\n" : bs.lvl >= 15 ? "Normal\n" : "Low\n");
+	} else if (strcmp(attr, "voltage_now") == 0) {
+		seq_printf(sf, "%d\n", bs.mv * 1000);
+	} else if (strcmp(attr, "voltage_ocv") == 0) {
+		seq_printf(sf, "%d\n", bs.ocv_mv * 1000);
+	} else if (strcmp(attr, "current_now") == 0) {
+		seq_printf(sf, "%d\n", bs.cur_now_ua);
+	} else if (strcmp(attr, "current_avg") == 0) {
+		seq_printf(sf, "%d\n", bs.cur_avg_ua);
 	} else if (strcmp(attr, "temp") == 0) {
-		seq_printf(sf, "%d\n", temp_now);
+		seq_printf(sf, "%d\n", bs.temp_tenths);
 	} else if (strcmp(attr, "charge_counter") == 0) {
-		seq_printf(sf, "%llu\n", (unsigned long long)charge_cnt);
+		seq_printf(sf, "%llu\n", (unsigned long long)bs.charge_cnt);
 	} else if (strcmp(attr, "charge_full") == 0) {
-		seq_printf(sf, "%llu\n", (unsigned long long)full_uah);
+		seq_printf(sf, "%llu\n", (unsigned long long)bs.full_uah);
 	} else if (strcmp(attr, "charge_full_design") == 0) {
-		seq_printf(sf, "%llu\n", (unsigned long long)design_uah);
+		seq_printf(sf, "%llu\n", (unsigned long long)bs.design_uah);
 	} else if (strcmp(attr, "present") == 0) {
 		seq_puts(sf, "1\n");
 	} else if (strcmp(attr, "health") == 0) {
@@ -1602,6 +1994,7 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 	case DF_CMD_ADD_PATH_RULE: {
 		struct df_cmd_path_rule req;
 		size_t plen;
+		u32 i;
 
 		if (!arg || copy_from_user(&req, arg, sizeof(req)))
 			return -EFAULT;
@@ -1611,6 +2004,14 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 			return -EINVAL;
 
 		down_write(&g_df_sem);
+		/* Deduplicate identical path rules */
+		for (i = 0; i < g_path_rule_count; i++) {
+			if (g_path_rule_lens[i] == (u16)plen &&
+			    memcmp(g_path_rules[i], req.prefix, plen) == 0) {
+				up_write(&g_df_sem);
+				return 0;
+			}
+		}
 		if (g_path_rule_count >= DF_MAX_PATH_RULES) {
 			up_write(&g_df_sem);
 			return -ENOSPC;
