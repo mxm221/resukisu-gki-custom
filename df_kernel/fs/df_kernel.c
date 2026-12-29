@@ -887,6 +887,31 @@ unsigned long df_map_vma_ino(struct file *file, unsigned long orig_ino)
 	return (unsigned long)df_perturb_ino_raw(file_inode(file), (u64)orig_ino);
 }
 
+bool df_should_hide_vma(struct vm_area_struct *vma)
+{
+	struct file *file;
+	struct dentry *dentry;
+	const char *dname;
+
+	if (!vma || !df_is_target_uid_current())
+		return false;
+	file = vma->vm_file;
+	if (!file)
+		return false;
+	dentry = file->f_path.dentry;
+	if (!dentry)
+		return false;
+	dname = (const char *)dentry->d_name.name;
+	if (!dname)
+		return false;
+	if (strncmp(dname, "memfd:art_jit_slab", 18) == 0 ||
+	    strncmp(dname, "memfd:anon_jit", 14) == 0) {
+		atomic64_inc(&g_hit_filter);
+		return true;
+	}
+	return false;
+}
+
 static void df_shift_ts(struct timespec64 *ts, s64 now_sec, s64 red_sec, u32 nsec_mix)
 {
 	/* Shift realistic post-2020 timestamps older than 1 hour; leave stock 2009 epoch & fresh writes intact */

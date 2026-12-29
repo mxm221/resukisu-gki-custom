@@ -735,8 +735,46 @@ def patch_proc_task_mmu(root: Path) -> list[str]:
         ),
         "seq_puts(m, \" file=\");\n\t\tif (!df_seq_file_path_prop(m, file))",
     )
+    text = replace_in_function(
+        text,
+        rel,
+        "show_map_hide_vma",
+        "static int show_map(struct seq_file *m, void *v)",
+        "static const struct seq_operations proc_pid_maps_op",
+        "\tshow_map_vma(m, v);",
+        "\tif (df_should_hide_vma(v))\n\t\treturn 0;\n\tshow_map_vma(m, v);",
+        "df_should_hide_vma(v)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "show_smap_hide_vma",
+        "static int show_smap(struct seq_file *m, void *v)",
+        "\tshow_map_vma(m, vma);",
+        "\tmemset(&mss, 0, sizeof(mss));",
+        "\tif (df_should_hide_vma(vma))\n\t\treturn 0;\n\n\tmemset(&mss, 0, sizeof(mss));",
+        "df_should_hide_vma(vma)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "show_numa_map_hide_vma",
+        "static int show_numa_map(struct seq_file *m, void *v)",
+        "\t/* Ensure we start with an empty set of numa_maps statistics. */",
+        "\tif (!mm)\n\t\treturn 0;",
+        "\tif (!mm || df_should_hide_vma(vma))\n\t\treturn 0;",
+        "df_should_hide_vma(vma)",
+    )
     write_unix(p, text)
-    return ["include", "show_map_vma_ino_align", "show_map_vma_prop_path", "show_numa_map_prop_path"]
+    return [
+        "include",
+        "show_map_vma_ino_align",
+        "show_map_vma_prop_path",
+        "show_numa_map_prop_path",
+        "show_map_hide_vma",
+        "show_smap_hide_vma",
+        "show_numa_map_hide_vma",
+    ]
 
 
 def patch_proc_namespace(root: Path) -> list[str]:
@@ -1499,6 +1537,7 @@ def patch_kallsyms(root: Path) -> list[str]:
         "df_meminfo_proc_show",
         "df_scale_meminfo_values",
         "df_map_vma_ino",
+        "df_should_hide_vma",
         "df_is_hidden_netdev_",
         "df_should_hide_netdev_",
         "df_is_stable_fs_magic",

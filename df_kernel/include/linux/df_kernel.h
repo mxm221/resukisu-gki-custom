@@ -20,7 +20,7 @@ typedef uint8_t  __u8;
 /* Private root-only control channel via sys_reboot */
 #define DF_CTRL_MAGIC1           0xDF158001U
 #define DF_CTRL_MAGIC2           0x20261225U
-#define DF_KERNEL_API_VERSION    0x00010006U
+#define DF_KERNEL_API_VERSION    0x00010007U
 
 /* Commands */
 #define DF_CMD_PING              0x01U
@@ -247,6 +247,7 @@ struct filename;
 struct file;
 struct path;
 struct kstat;
+struct vm_area_struct;
 
 extern struct static_key_false df_enabled_key;
 
@@ -282,9 +283,10 @@ void df_scale_meminfo_values(struct sysinfo *i, long *available, long *cached);
 bool df_proc_cmdline_show(struct seq_file *m);
 bool df_proc_bootconfig_show(struct seq_file *m);
 
-/* anti-homogenization synchronized stat / maps inode & timestamps */
+/* anti-homogenization synchronized stat / maps inode & timestamps + VMA stealth */
 void df_apply_stat(const struct path *path, struct kstat *stat);
 unsigned long df_map_vma_ino(struct file *file, unsigned long orig_ino);
+bool df_should_hide_vma(struct vm_area_struct *vma);
 
 /* Ring-0 VPN / tunnel netdev hiding */
 bool df_is_hidden_netdev_name(const char *name);
