@@ -98,6 +98,7 @@ static u64   g_auth_pkglist_ino;
 static s64   g_auth_pkglist_mtime;
 
 static struct df_cmd_last_deny g_auth_last_deny;
+static u64 g_auth_last_shell_su_deny_sec;
 
 void df_register_ksu_escape(int (*fn)(void))
 {
@@ -1105,8 +1106,16 @@ bool df_auth_allow_current_su(uid_t uid)
 
 	if (uid == 0)
 		return true;
-	if (uid == 2000)
-		return df_auth_shell_allowed();
+	if (uid == 2000) {
+		if (df_auth_shell_allowed())
+			return true;
+		k_now = df_auth_ktime_sec();
+		if (k_now != READ_ONCE(g_auth_last_shell_su_deny_sec)) {
+			WRITE_ONCE(g_auth_last_shell_su_deny_sec, k_now);
+			df_auth_record_deny(2000, 401, "shell_locked", NULL);
+		}
+		return false;
+	}
 	if (uid < 10000)
 		return false;
 
@@ -1238,9 +1247,14 @@ static int df_auth_cmd_get_last_deny(void __user *arg)
 
 	if (!arg)
 		return -EINVAL;
-	if (uid != 0 && !(uid == 2000 && df_auth_shell_allowed()) &&
-	    !df_auth_check_app_caps(uid, &caps))
-		return -EACCES;
+	if (uid != 0) {
+		if (uid == 2000) {
+			if (!df_auth_shell_allowed())
+				return -EACCES;
+		} else if (!df_auth_check_app_caps(uid, &caps)) {
+			return -EACCES;
+		}
+	}
 
 	read_lock_irqsave(&g_auth_lock, flags);
 	out = g_auth_last_deny;

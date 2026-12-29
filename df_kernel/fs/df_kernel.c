@@ -1112,12 +1112,34 @@ static void df_eval_battery(u32 seed, u64 now_sec, u64 full_uah, u64 design_uah,
 	out->charge_cnt = div64_u64(full_uah * (u64)lvl_x100, 10000ULL);
 }
 
-/* Dynamic Ring-0 battery sysfs matching BatteryHooker.java & AppVpnHooks.java v5.2 formula */
+/* Deterministic virtual battery serial derived from g_battery_seed */
+static void df_fmt_batt_serial(u32 seed, char *buf, size_t sz)
+{
+	static const char alnum[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+	u32 x = (seed * 0x9E3779B1U) ^ 0xA5A55A5AU;
+	size_t i;
+
+	if (sz < 17) {
+		if (sz > 0)
+			buf[0] = '\0';
+		return;
+	}
+	for (i = 0; i < 16; i++) {
+		x = x * 1664525U + 1013904223U + (u32)(i * 0x45D9F3BU);
+		buf[i] = alnum[(x >> 16) % 34U];
+	}
+	buf[16] = '\0';
+}
+
+/* Dynamic Ring-0 battery sysfs matching BatteryHooker.java & AppVpnHooks.java v5.5 formula */
 static bool df_kernfs_try_battery_show(struct seq_file *sf, const char *kpath)
 {
-	const char *ps, *slash, *attr;
+	const char *ps, *slash, *attr, *cap_lvl;
 	struct df_batt_state bs;
-	size_t slen;
+	char sname[40];
+	char bser[20];
+	size_t slen, clen;
+	u32 seed, cycle_cnt;
 
 	if (!READ_ONCE(g_battery_enabled) || !kpath)
 		return false;
@@ -1141,21 +1163,47 @@ static bool df_kernfs_try_battery_show(struct seq_file *sf, const char *kpath)
 			atomic64_inc(&g_hit_battery);
 			return true;
 		}
+		if (strcmp(attr, "status") == 0) {
+			seq_puts(sf, "Not charging\n");
+			atomic64_inc(&g_hit_battery);
+			return true;
+		}
+		if (strcmp(attr, "uevent") == 0) {
+			clen = slen < (sizeof(sname) - 1) ? slen : (sizeof(sname) - 1);
+			memcpy(sname, ps, clen);
+			sname[clen] = '\0';
+			seq_printf(sf,
+				   "POWER_SUPPLY_NAME=%s\n"
+				   "POWER_SUPPLY_ONLINE=0\n"
+				   "POWER_SUPPLY_PRESENT=0\n"
+				   "POWER_SUPPLY_STATUS=Not charging\n"
+				   "POWER_SUPPLY_CURRENT_MAX=0\n"
+				   "POWER_SUPPLY_VOLTAGE_MAX=0\n",
+				   sname);
+			atomic64_inc(&g_hit_battery);
+			return true;
+		}
 		return false;
 	}
 
-	df_eval_battery(READ_ONCE(g_battery_seed),
+	seed = READ_ONCE(g_battery_seed);
+	df_eval_battery(seed,
 			(u64)ktime_get_real_seconds(),
 			READ_ONCE(g_battery_full_uah),
 			READ_ONCE(g_battery_design_uah),
 			&bs);
+	cap_lvl = bs.lvl >= 95 ? "Full" :
+		  bs.lvl >= 80 ? "High" :
+		  bs.lvl >= 15 ? "Normal" : "Low";
+	cycle_cnt = 18U + (((seed * 0x45D9F3BU) ^ (seed >> 11)) % 145U);
+	df_fmt_batt_serial(seed, bser, sizeof(bser));
 
 	if (strcmp(attr, "status") == 0) {
 		seq_puts(sf, "Discharging\n");
 	} else if (strcmp(attr, "capacity") == 0) {
 		seq_printf(sf, "%d\n", bs.lvl);
 	} else if (strcmp(attr, "capacity_level") == 0) {
-		seq_puts(sf, bs.lvl >= 95 ? "Full\n" : bs.lvl >= 80 ? "High\n" : bs.lvl >= 15 ? "Normal\n" : "Low\n");
+		seq_printf(sf, "%s\n", cap_lvl);
 	} else if (strcmp(attr, "voltage_now") == 0) {
 		seq_printf(sf, "%d\n", bs.mv * 1000);
 	} else if (strcmp(attr, "voltage_ocv") == 0) {
@@ -1172,10 +1220,46 @@ static bool df_kernfs_try_battery_show(struct seq_file *sf, const char *kpath)
 		seq_printf(sf, "%llu\n", (unsigned long long)bs.full_uah);
 	} else if (strcmp(attr, "charge_full_design") == 0) {
 		seq_printf(sf, "%llu\n", (unsigned long long)bs.design_uah);
+	} else if (strcmp(attr, "cycle_count") == 0) {
+		seq_printf(sf, "%u\n", cycle_cnt);
+	} else if (strcmp(attr, "serial_number") == 0) {
+		seq_printf(sf, "%s\n", bser);
 	} else if (strcmp(attr, "present") == 0) {
 		seq_puts(sf, "1\n");
 	} else if (strcmp(attr, "health") == 0) {
 		seq_puts(sf, "Good\n");
+	} else if (strcmp(attr, "uevent") == 0) {
+		seq_printf(sf,
+			   "POWER_SUPPLY_NAME=battery\n"
+			   "POWER_SUPPLY_TYPE=Battery\n"
+			   "POWER_SUPPLY_STATUS=Discharging\n"
+			   "POWER_SUPPLY_PRESENT=1\n"
+			   "POWER_SUPPLY_HEALTH=Good\n"
+			   "POWER_SUPPLY_CAPACITY=%d\n"
+			   "POWER_SUPPLY_CAPACITY_LEVEL=%s\n"
+			   "POWER_SUPPLY_VOLTAGE_NOW=%d\n"
+			   "POWER_SUPPLY_VOLTAGE_OCV=%d\n"
+			   "POWER_SUPPLY_CURRENT_NOW=%d\n"
+			   "POWER_SUPPLY_CURRENT_AVG=%d\n"
+			   "POWER_SUPPLY_TEMP=%d\n"
+			   "POWER_SUPPLY_TECHNOLOGY=Li-ion\n"
+			   "POWER_SUPPLY_CHARGE_COUNTER=%llu\n"
+			   "POWER_SUPPLY_CHARGE_FULL=%llu\n"
+			   "POWER_SUPPLY_CHARGE_FULL_DESIGN=%llu\n"
+			   "POWER_SUPPLY_CYCLE_COUNT=%u\n"
+			   "POWER_SUPPLY_SERIAL_NUMBER=%s\n",
+			   bs.lvl,
+			   cap_lvl,
+			   bs.mv * 1000,
+			   bs.ocv_mv * 1000,
+			   bs.cur_now_ua,
+			   bs.cur_avg_ua,
+			   bs.temp_tenths,
+			   (unsigned long long)bs.charge_cnt,
+			   (unsigned long long)bs.full_uah,
+			   (unsigned long long)bs.design_uah,
+			   cycle_cnt,
+			   bser);
 	} else {
 		return false;
 	}
