@@ -735,16 +735,29 @@ def patch_proc_task_mmu(root: Path) -> list[str]:
         ),
         "seq_puts(m, \" file=\");\n\t\tif (!df_seq_file_path_prop(m, file))",
     )
-    text = replace_in_function(
-        text,
-        rel,
-        "show_map_hide_vma",
-        "static int show_map(struct seq_file *m, void *v)",
-        "static const struct seq_operations proc_pid_maps_op",
-        "\tshow_map_vma(m, v);",
-        "\tif (df_should_hide_vma(v))\n\t\treturn 0;\n\tshow_map_vma(m, v);",
-        "df_should_hide_vma(v)",
-    )
+    sm_start = "static int show_map(struct seq_file *m, void *v)"
+    sm_end = "static const struct seq_operations proc_pid_maps_op"
+    s_i = text.find(sm_start)
+    e_i = text.find(sm_end, s_i if s_i >= 0 else 0)
+    if s_i < 0 or e_i < 0:
+        raise RuntimeError(f"[{rel}:show_map_hide_vma] function bounds not found")
+    sm_body = text[s_i:e_i]
+    if "df_should_hide_vma(" not in sm_body:
+        if "\tstruct vm_area_struct *vma = v;\n" in sm_body:
+            sm_body = sm_body.replace(
+                "\tstruct vm_area_struct *vma = v;\n",
+                "\tstruct vm_area_struct *vma = v;\n\n\tif (df_should_hide_vma(vma))\n\t\treturn 0;\n",
+                1,
+            )
+        elif "\tshow_map_vma(m, v);" in sm_body:
+            sm_body = sm_body.replace(
+                "\tshow_map_vma(m, v);",
+                "\tif (df_should_hide_vma(v))\n\t\treturn 0;\n\tshow_map_vma(m, v);",
+                1,
+            )
+        else:
+            raise RuntimeError(f"[{rel}:show_map_hide_vma] anchor not found in show_map")
+        text = text[:s_i] + sm_body + text[e_i:]
     text = replace_in_function(
         text,
         rel,
