@@ -5,6 +5,7 @@
  */
 #include <linux/df_kernel.h>
 #include <linux/atomic.h>
+#include <linux/cpumask.h>
 #include <linux/cred.h>
 #include <linux/ctype.h>
 #include <linux/dcache.h>
@@ -408,18 +409,26 @@ void df_adjust_uptime(struct timespec64 *uptime, struct timespec64 *idle)
 
 	uptime->tv_sec += off;
 	if (idle) {
+		u32 npos = num_possible_cpus();
 		u32 cores = READ_ONCE(g_target_cpu_cores);
 		u32 c;
 		u64 sum_idle_pm = 0ULL;
+		u64 add_sec, rem_ms = 0ULL;
 
-		if (!cores)
-			cores = num_possible_cpus();
+		if (!cores || cores > npos)
+			cores = npos;
 		if (cores > 64U)
 			cores = 64U;
 		for (c = 0U; c < cores; c++)
 			sum_idle_pm += (u64)df_stat_cpu_idle_pm(c);
-		/* Match exact sum of per-CPU idle offsets reported in /proc/stat */
-		idle->tv_sec += (s64)div64_u64((u64)off * sum_idle_pm, 1000ULL);
+		/* Match exact sum of per-CPU idle offsets reported in /proc/stat (ms precision) */
+		add_sec = div64_u64_rem((u64)off * sum_idle_pm, 1000ULL, &rem_ms);
+		idle->tv_sec += (s64)add_sec;
+		idle->tv_nsec += (long)(rem_ms * NSEC_PER_MSEC);
+		if (idle->tv_nsec >= NSEC_PER_SEC) {
+			idle->tv_sec += 1;
+			idle->tv_nsec -= NSEC_PER_SEC;
+		}
 	}
 }
 
@@ -456,6 +465,22 @@ bool df_stat_skip_cpu(unsigned int cpu)
 		return false;
 	cores = READ_ONCE(g_target_cpu_cores);
 	return cores > 0U && cpu >= cores;
+}
+
+void df_mask_cpumask_for_current(struct cpumask *mask)
+{
+	u32 cores;
+	unsigned int cpu;
+
+	if (!mask || !df_is_target_uid_current())
+		return;
+	cores = READ_ONCE(g_target_cpu_cores);
+	if (!cores || cores >= nr_cpu_ids)
+		return;
+	for (cpu = cores; cpu < nr_cpu_ids; cpu++)
+		cpumask_clear_cpu(cpu, mask);
+	if (cpumask_empty(mask))
+		cpumask_set_cpu(0, mask);
 }
 
 void df_stat_add_cpu_offset(unsigned int cpu, u64 *user, u64 *nice, u64 *system,
@@ -1154,17 +1179,27 @@ static bool df_kernfs_try_battery_show(struct seq_file *sf, const char *kpath)
 	attr = slash + 1;
 	slen = (size_t)(slash - ps);
 
-	/* All charger supplies (usb, ac, mains, wireless, gcpm, tcpm*, dc) stay offline */
-	if (!(slen == 7 && memcmp(ps, "battery", 7) == 0)) {
+	/* All non-battery/non-fuel-gauge charger supplies stay offline */
+	if (!((slen == 7 && memcmp(ps, "battery", 7) == 0) ||
+	      (slen == 5 && memcmp(ps, "maxfg", 5) == 0))) {
 		if (strcmp(attr, "online") == 0 ||
+		    strcmp(attr, "present") == 0 ||
 		    strcmp(attr, "current_max") == 0 ||
-		    strcmp(attr, "voltage_max") == 0) {
+		    strcmp(attr, "voltage_max") == 0 ||
+		    strcmp(attr, "voltage_now") == 0 ||
+		    strcmp(attr, "current_now") == 0 ||
+		    strcmp(attr, "input_current_limit") == 0) {
 			seq_puts(sf, "0\n");
 			atomic64_inc(&g_hit_battery);
 			return true;
 		}
 		if (strcmp(attr, "status") == 0) {
 			seq_puts(sf, "Not charging\n");
+			atomic64_inc(&g_hit_battery);
+			return true;
+		}
+		if (strcmp(attr, "usb_type") == 0) {
+			seq_puts(sf, "[Unknown]\n");
 			atomic64_inc(&g_hit_battery);
 			return true;
 		}
@@ -1228,6 +1263,27 @@ static bool df_kernfs_try_battery_show(struct seq_file *sf, const char *kpath)
 		seq_puts(sf, "1\n");
 	} else if (strcmp(attr, "health") == 0) {
 		seq_puts(sf, "Good\n");
+	} else if (strcmp(attr, "charge_type") == 0) {
+		seq_puts(sf, "N/A\n");
+	} else if (strcmp(attr, "voltage_avg") == 0) {
+		seq_printf(sf, "%d\n", bs.mv * 1000);
+	} else if (strcmp(attr, "capacity_raw") == 0) {
+		seq_printf(sf, "%u\n", bs.lvl_x100);
+	} else if (strcmp(attr, "constant_charge_current_max") == 0 ||
+		   strcmp(attr, "constant_charge_voltage_max") == 0) {
+		seq_puts(sf, "0\n");
+	} else if (strcmp(attr, "time_to_full_now") == 0) {
+		seq_puts(sf, "-1\n");
+	} else if (strcmp(attr, "time_to_empty_now") == 0) {
+		seq_printf(sf, "%d\n", bs.lvl * 380);
+	} else if (strcmp(attr, "manufacturer") == 0) {
+		seq_puts(sf, "ATL\n");
+	} else if (strcmp(attr, "model_name") == 0) {
+		seq_puts(sf, "Li-ion\n");
+	} else if (strcmp(attr, "manufacture_date") == 0) {
+		seq_puts(sf, "2025-06-15\n");
+	} else if (strcmp(attr, "first_usage_date") == 0) {
+		seq_puts(sf, "2025-08-01\n");
 	} else if (strcmp(attr, "uevent") == 0) {
 		seq_printf(sf,
 			   "POWER_SUPPLY_NAME=battery\n"
@@ -1322,8 +1378,20 @@ bool df_kernfs_seq_show(struct seq_file *sf, struct kernfs_node *kn)
 		for (i = 0; i < g_sysfs_count; i++) {
 			if (g_sysfs_entries[i].path_len == (u16)plen &&
 			    memcmp(g_sysfs_entries[i].path, kpath, plen) == 0) {
-				seq_write(sf, g_sysfs_entries[i].val,
-					  g_sysfs_entries[i].val_len);
+				if (READ_ONCE(g_battery_enabled) &&
+				    g_sysfs_entries[i].val_len == 20 &&
+				    memcmp(g_sysfs_entries[i].val, "__DF_BATT_TEMP_MC__\n", 20) == 0) {
+					struct df_batt_state bs;
+					df_eval_battery(READ_ONCE(g_battery_seed),
+							(u64)ktime_get_real_seconds(),
+							READ_ONCE(g_battery_full_uah),
+							READ_ONCE(g_battery_design_uah),
+							&bs);
+					seq_printf(sf, "%d\n", bs.temp_tenths * 100);
+				} else {
+					seq_write(sf, g_sysfs_entries[i].val,
+						  g_sysfs_entries[i].val_len);
+				}
 				handled = true;
 				break;
 			}
@@ -1370,7 +1438,8 @@ bool df_kernfs_should_filter_child(struct kernfs_node *parent, struct kernfs_nod
 			rule += 4;
 			rlen -= 4;
 		}
-		if (rlen > 0 && plen >= rlen && strncmp(kpath, rule, rlen) == 0) {
+		if (rlen > 0 && plen >= rlen && strncmp(kpath, rule, rlen) == 0 &&
+		    (plen == rlen || kpath[rlen] == '/')) {
 			filtered = true;
 			break;
 		}
@@ -1384,32 +1453,67 @@ bool df_kernfs_should_filter_child(struct kernfs_node *parent, struct kernfs_nod
 
 /* ==================== path rules & property redirection ==================== */
 
+/* Collapse repeated '/' and '/./' components into stack buffer */
+static const char *df_norm_path(const char *in, char *buf, size_t bsz, size_t *out_len)
+{
+	size_t oi = 0;
+	const char *p = in;
+
+	if (!strstr(in, "//") && !strstr(in, "/./")) {
+		*out_len = strlen(in);
+		return in;
+	}
+	while (*p && oi + 1 < bsz) {
+		if (*p == '/') {
+			buf[oi++] = '/';
+			while (*p == '/')
+				p++;
+			while (p[0] == '.' && (p[1] == '/' || p[1] == '\0')) {
+				p++;
+				while (*p == '/')
+					p++;
+			}
+		} else {
+			buf[oi++] = *p++;
+		}
+	}
+	while (oi > 1 && buf[oi - 1] == '/')
+		oi--;
+	buf[oi] = '\0';
+	*out_len = oi;
+	return buf;
+}
+
 bool df_should_filter_path_name(const char *path_str)
 {
+	char norm_buf[256];
+	const char *np;
 	u32 cores, i;
-	size_t plen;
+	size_t plen = 0;
 	bool filtered = false;
 
 	if (!path_str || path_str[0] != '/' || !df_is_target_uid_current())
 		return false;
 
+	np = df_norm_path(path_str, norm_buf, sizeof(norm_buf), &plen);
+
 	cores = READ_ONCE(g_target_cpu_cores);
-	if (cores && df_is_excess_cpu_path(path_str, cores)) {
+	if (cores && df_is_excess_cpu_path(np, cores)) {
 		atomic64_inc(&g_hit_filter);
 		return true;
 	}
 
-	if (df_is_hidden_netdev_sysfs_path(path_str)) {
+	if (df_is_hidden_netdev_sysfs_path(np)) {
 		atomic64_inc(&g_hit_net_hide);
 		return true;
 	}
 
-	plen = strlen(path_str);
 	down_read(&g_df_sem);
 	for (i = 0; i < g_path_rule_count; i++) {
 		u16 rlen = g_path_rule_lens[i];
 		if (rlen > 0 && plen >= rlen &&
-		    memcmp(path_str, g_path_rules[i], rlen) == 0) {
+		    memcmp(np, g_path_rules[i], rlen) == 0 &&
+		    (plen == rlen || np[rlen] == '/')) {
 			filtered = true;
 			break;
 		}
@@ -1423,14 +1527,17 @@ bool df_should_filter_path_name(const char *path_str)
 
 struct filename *df_maybe_redirect_prop_name(const char *orig_name)
 {
+	char norm_buf[256];
 	char alt[512];
 	const char *rest;
-	size_t orig_len, rest_len;
+	size_t orig_len = 0, rest_len;
 	struct filename *fn = NULL;
 	u32 i;
 
 	if (!orig_name || orig_name[0] != '/')
 		return NULL;
+
+	orig_name = df_norm_path(orig_name, norm_buf, sizeof(norm_buf), &orig_len);
 
 	if (strncmp(orig_name, DF_PROP_ORIG_PREFIX, DF_PROP_ORIG_LEN) == 0) {
 		if (!df_is_prop_redir_current())
@@ -1463,7 +1570,6 @@ struct filename *df_maybe_redirect_prop_name(const char *orig_name)
 	if (!READ_ONCE(g_file_redir_count) || strstr(orig_name, ".."))
 		return NULL;
 
-	orig_len = strlen(orig_name);
 	down_read(&g_df_sem);
 	if (g_file_redirs && g_file_redir_count > 0) {
 		for (i = 0; i < g_file_redir_count; i++) {

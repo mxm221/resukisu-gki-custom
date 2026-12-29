@@ -440,13 +440,40 @@ def patch_proc_uptime(root: Path) -> list[str]:
     text = replace_exact_once(
         text,
         rel,
+        "uptime_skip_cpu",
+        "\tfor_each_possible_cpu(i) {\n\t\tstruct kernel_cpustat kcs;\n\n\t\tkcpustat_cpu_fetch(&kcs, i);",
+        "\tfor_each_possible_cpu(i) {\n\t\tstruct kernel_cpustat kcs;\n\n\t\tif (df_stat_skip_cpu(i))\n\t\t\tcontinue;\n\n\t\tkcpustat_cpu_fetch(&kcs, i);",
+        "df_stat_skip_cpu(i)",
+    )
+    text = replace_exact_once(
+        text,
+        rel,
         "uptime_proc_show",
         "\tidle.tv_sec = div_u64_rem(idle_nsec, NSEC_PER_SEC, &rem);\n\tidle.tv_nsec = rem;",
         "\tidle.tv_sec = div_u64_rem(idle_nsec, NSEC_PER_SEC, &rem);\n\tidle.tv_nsec = rem;\n\tdf_adjust_uptime(&uptime, &idle);",
         "df_adjust_uptime(&uptime, &idle)",
     )
     write_unix(p, text)
-    return ["include", "uptime_proc_show"]
+    return ["include", "uptime_skip_cpu", "uptime_proc_show"]
+
+
+def patch_sched_core(root: Path) -> list[str]:
+    rel = "kernel/sched/core.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/syscalls.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "sched_getaffinity_mask_cores",
+        "SYSCALL_DEFINE3(sched_getaffinity,",
+        "static void do_sched_yield(void)",
+        "\tret = sched_getaffinity(pid, mask);\n\tif (ret == 0) {\n\t\tunsigned int retlen = min(len, cpumask_size());",
+        "\tret = sched_getaffinity(pid, mask);\n\tif (ret == 0) {\n\t\tunsigned int retlen = min(len, cpumask_size());\n\n\t\tdf_mask_cpumask_for_current(mask);",
+        "df_mask_cpumask_for_current(mask)",
+    )
+    write_unix(p, text)
+    return ["include", "sched_getaffinity_mask_cores"]
 
 
 def patch_proc_stat(root: Path) -> list[str]:
@@ -671,8 +698,28 @@ def patch_proc_base(root: Path) -> list[str]:
         ),
         "df_rewrite_prop_path_buf(",
     )
+    text = replace_in_function(
+        text,
+        rel,
+        "proc_map_files_lookup_hide_vma",
+        "static struct dentry *proc_map_files_lookup(",
+        "static const struct inode_operations proc_map_files_inode_operations",
+        "\tvma = find_exact_vma(mm, vm_start, vm_end);\n\tif (!vma)\n\t\tgoto out_no_vma;",
+        "\tvma = find_exact_vma(mm, vm_start, vm_end);\n\tif (!vma || df_should_hide_vma(vma))\n\t\tgoto out_no_vma;",
+        "df_should_hide_vma(vma)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "proc_map_files_readdir_hide_vma",
+        "proc_map_files_readdir(struct file *file, struct dir_context *ctx)",
+        "static const struct file_operations proc_map_files_operations",
+        "\tfor_each_vma(vmi, vma) {\n\t\tif (!vma->vm_file)\n\t\t\tcontinue;",
+        "\tfor_each_vma(vmi, vma) {\n\t\tif (!vma->vm_file || df_should_hide_vma(vma))\n\t\t\tcontinue;",
+        "df_should_hide_vma(vma)",
+    )
     write_unix(p, text)
-    return ["include", "do_proc_readlink_prop_rewrite"]
+    return ["include", "do_proc_readlink_prop_rewrite", "proc_map_files_lookup_hide_vma", "proc_map_files_readdir_hide_vma"]
 
 
 def patch_proc_task_mmu(root: Path) -> list[str]:
@@ -778,6 +825,16 @@ def patch_proc_task_mmu(root: Path) -> list[str]:
         "\tif (!mm || df_should_hide_vma(vma))\n\t\treturn 0;",
         "df_should_hide_vma(vma)",
     )
+    text = replace_in_function(
+        text,
+        rel,
+        "show_smaps_rollup_hide_vma",
+        "static int show_smaps_rollup(struct seq_file *m, void *v)",
+        "if (mmap_lock_is_contended(mm))",
+        "\tsmap_gather_stats(vma, &mss, 0);",
+        "\tif (!df_should_hide_vma(vma))\n\t\t\tsmap_gather_stats(vma, &mss, 0);",
+        "df_should_hide_vma(vma)",
+    )
     write_unix(p, text)
     return [
         "include",
@@ -787,6 +844,7 @@ def patch_proc_task_mmu(root: Path) -> list[str]:
         "show_map_hide_vma",
         "show_smap_hide_vma",
         "show_numa_map_hide_vma",
+        "show_smaps_rollup_hide_vma",
     ]
 
 
@@ -1542,6 +1600,10 @@ def patch_kallsyms(root: Path) -> list[str]:
         "df_tri_wave",
         "df_eval_",
         "df_batt_",
+        "df_fmt_",
+        "df_mask_",
+        "df_norm_",
+        "DF_",
         "sirq_w",
         "df_fill_boot_id",
         "df_has_blob_for_current",
@@ -1796,6 +1858,7 @@ def main() -> int:
         ("fs/Makefile", patch_fs_makefile),
         ("kernel/reboot.c", patch_kernel_reboot),
         ("kernel/sys.c", patch_kernel_sys),
+        ("kernel/sched/core.c", patch_sched_core),
         ("kernel/time/posix-timers.c", patch_posix_timers),
         ("drivers/char/random.c", patch_random),
         ("fs/proc/cmdline.c", patch_proc_cmdline),

@@ -20,7 +20,7 @@ typedef uint8_t  __u8;
 /* Private root-only control channel via sys_reboot */
 #define DF_CTRL_MAGIC1           0xDF158001U
 #define DF_CTRL_MAGIC2           0x20261225U
-#define DF_KERNEL_API_VERSION    0x00010008U
+#define DF_KERNEL_API_VERSION    0x00010009U
 
 /* Commands */
 #define DF_CMD_PING              0x01U
@@ -75,8 +75,8 @@ typedef uint8_t  __u8;
 #define DF_MAX_BLOB_SIZE         (256U * 1024U)
 #define DF_MAX_SYSFS_ENTRIES     512U
 #define DF_MAX_SYSFS_PATH        192U
-#define DF_MAX_SYSFS_VAL         256U
-#define DF_MAX_PATH_RULES        192U
+#define DF_MAX_SYSFS_VAL         512U
+#define DF_MAX_PATH_RULES        512U
 #define DF_MAX_PATH_RULE_LEN     160U
 #define DF_MAX_PROP_DIR_LEN      128U
 #define DF_MAX_FILE_REDIRS       128U
@@ -248,6 +248,7 @@ struct file;
 struct path;
 struct kstat;
 struct vm_area_struct;
+struct cpumask;
 
 extern struct static_key_false df_enabled_key;
 
@@ -263,6 +264,7 @@ void df_adjust_uptime(struct timespec64 *uptime, struct timespec64 *idle);
 void df_adjust_boottime_ts64(struct timespec64 *tp);
 u64  df_adjust_btime_sec(u64 btime_sec);
 bool df_stat_skip_cpu(unsigned int cpu);
+void df_mask_cpumask_for_current(struct cpumask *mask);
 void df_stat_add_cpu_offset(unsigned int cpu, u64 *user, u64 *nice, u64 *system,
 			    u64 *idle, u64 *iowait, u64 *irq, u64 *softirq);
 void df_stat_adjust_counters(u64 *sum_intr, u64 *ctxt, unsigned long *forks,

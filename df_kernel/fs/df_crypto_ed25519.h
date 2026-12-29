@@ -2949,7 +2949,7 @@ static void sc_muladd(unsigned char *s, const unsigned char *a, const unsigned c
 
 
 /* the K array */
-static const uint64_t DF_SHA512_K[80] = {
+static const uint64_t df_sha512_k[80] = {
     0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 
     0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
     0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 
@@ -3046,7 +3046,7 @@ static int df_sha512_compress(df_sha512_ctx *md, unsigned char *buf)
 
 /* Compress */
     #define RND(a,b,c,d,e,f,g,h,i) \
-    t0 = h + Sigma1(e) + Ch(e, f, g) + DF_SHA512_K[i] + W[i]; \
+    t0 = h + Sigma1(e) + Ch(e, f, g) + df_sha512_k[i] + W[i]; \
     t1 = Sigma0(a) + Maj(a, b, c);\
     d += t0; \
     h  = t0 + t1;
