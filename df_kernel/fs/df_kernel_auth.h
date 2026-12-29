@@ -719,50 +719,49 @@ static bool df_extract_pkg_from_apk_path(const char *path, char *out_pkg, size_t
 	return true;
 }
 
-/* Refresh cached /data/system/packages.list under init_cred (caller holds g_auth_apk_mtx) */
+/* Refresh cached /data/system/packages.list under kernel cred (caller holds g_auth_apk_mtx) */
 static int df_auth_refresh_pkglist_locked(void)
 {
+	struct cred *kcred;
 	const struct cred *old_cred;
 	struct file *filp;
 	struct inode *ino_p;
 	loff_t fsize, pos = 0;
-	char *nbuf;
+	char *nbuf = NULL;
 	ssize_t rd;
 	int ret = 0;
 
-	old_cred = override_creds(&init_cred);
+	kcred = prepare_kernel_cred(&init_task);
+	if (!kcred)
+		return -ENOMEM;
+	old_cred = override_creds(kcred);
 	filp = filp_open("/data/system/packages.list", O_RDONLY, 0);
 	if (IS_ERR(filp)) {
-		revert_creds(old_cred);
-		return PTR_ERR(filp);
+		ret = PTR_ERR(filp);
+		goto out_cred;
 	}
 	ino_p = file_inode(filp);
 	fsize = i_size_read(ino_p);
 	if (fsize <= 0 || fsize > (2ULL * 1024ULL * 1024ULL)) {
-		fput(filp);
-		revert_creds(old_cred);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out_fput;
 	}
 	if (g_auth_pkglist_buf &&
 	    g_auth_pkglist_ino == ino_p->i_ino &&
 	    g_auth_pkglist_mtime == ino_p->i_mtime.tv_sec &&
 	    g_auth_pkglist_len == (size_t)fsize) {
-		fput(filp);
-		revert_creds(old_cred);
-		return 0;
+		goto out_fput;
 	}
 	nbuf = kvmalloc((size_t)fsize + 1, GFP_KERNEL);
 	if (!nbuf) {
-		fput(filp);
-		revert_creds(old_cred);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto out_fput;
 	}
 	rd = kernel_read(filp, nbuf, (size_t)fsize, &pos);
-	fput(filp);
-	revert_creds(old_cred);
 	if (rd != (ssize_t)fsize) {
 		kvfree(nbuf);
-		return -EIO;
+		ret = -EIO;
+		goto out_fput;
 	}
 	nbuf[fsize] = '\0';
 	kvfree(g_auth_pkglist_buf);
@@ -770,6 +769,12 @@ static int df_auth_refresh_pkglist_locked(void)
 	g_auth_pkglist_len = (size_t)fsize;
 	g_auth_pkglist_ino = ino_p->i_ino;
 	g_auth_pkglist_mtime = ino_p->i_mtime.tv_sec;
+
+out_fput:
+	fput(filp);
+out_cred:
+	revert_creds(old_cred);
+	put_cred(kcred);
 	return ret;
 }
 
