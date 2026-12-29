@@ -92,6 +92,11 @@ static u32  g_auth_ops_nonce_idx;
 static struct df_apk_sig_cache_entry g_auth_apk_cache[DF_APK_CACHE_SLOTS];
 static u32  g_auth_apk_cache_next;
 
+static char *g_auth_pkglist_buf;
+static size_t g_auth_pkglist_len;
+static u64   g_auth_pkglist_ino;
+static s64   g_auth_pkglist_mtime;
+
 static struct df_cmd_last_deny g_auth_last_deny;
 
 void df_register_ksu_escape(int (*fn)(void))
@@ -714,12 +719,167 @@ static bool df_extract_pkg_from_apk_path(const char *path, char *out_pkg, size_t
 	return true;
 }
 
-/* Find running base.apk struct file * from task or up to 4 same-uid ancestor tasks */
-static struct file *df_find_task_base_apk(uid_t uid, char *out_pkg, size_t out_sz)
+/* Refresh cached /data/system/packages.list under init_cred (caller holds g_auth_apk_mtx) */
+static int df_auth_refresh_pkglist_locked(void)
+{
+	const struct cred *old_cred;
+	struct file *filp;
+	struct inode *ino_p;
+	loff_t fsize, pos = 0;
+	char *nbuf;
+	ssize_t rd;
+	int ret = 0;
+
+	old_cred = override_creds(&init_cred);
+	filp = filp_open("/data/system/packages.list", O_RDONLY, 0);
+	if (IS_ERR(filp)) {
+		revert_creds(old_cred);
+		return PTR_ERR(filp);
+	}
+	ino_p = file_inode(filp);
+	fsize = i_size_read(ino_p);
+	if (fsize <= 0 || fsize > (2ULL * 1024ULL * 1024ULL)) {
+		fput(filp);
+		revert_creds(old_cred);
+		return -EINVAL;
+	}
+	if (g_auth_pkglist_buf &&
+	    g_auth_pkglist_ino == ino_p->i_ino &&
+	    g_auth_pkglist_mtime == ino_p->i_mtime.tv_sec &&
+	    g_auth_pkglist_len == (size_t)fsize) {
+		fput(filp);
+		revert_creds(old_cred);
+		return 0;
+	}
+	nbuf = kvmalloc((size_t)fsize + 1, GFP_KERNEL);
+	if (!nbuf) {
+		fput(filp);
+		revert_creds(old_cred);
+		return -ENOMEM;
+	}
+	rd = kernel_read(filp, nbuf, (size_t)fsize, &pos);
+	fput(filp);
+	revert_creds(old_cred);
+	if (rd != (ssize_t)fsize) {
+		kvfree(nbuf);
+		return -EIO;
+	}
+	nbuf[fsize] = '\0';
+	kvfree(g_auth_pkglist_buf);
+	g_auth_pkglist_buf = nbuf;
+	g_auth_pkglist_len = (size_t)fsize;
+	g_auth_pkglist_ino = ino_p->i_ino;
+	g_auth_pkglist_mtime = ino_p->i_mtime.tv_sec;
+	return ret;
+}
+
+/* Unforgeable uid -> (packageName, versionCode) lookup from /data/system/packages.list.
+ * Prefers a package present in g_auth_rules (handles sharedUserId cleanly). */
+static bool df_auth_lookup_uid_pkg(uid_t uid, char *out_pkg, size_t out_sz, u32 *out_ver, bool *out_in_rules)
+{
+	const char *p, *end;
+	bool found_any = false, matched_rule = false;
+	char first_pkg[96];
+	u32 first_ver = 0;
+
+	first_pkg[0] = '\0';
+	*out_pkg = '\0';
+	if (out_ver)
+		*out_ver = 0;
+	if (out_in_rules)
+		*out_in_rules = false;
+
+	mutex_lock(&g_auth_apk_mtx);
+	if (df_auth_refresh_pkglist_locked() != 0 || !g_auth_pkglist_buf) {
+		mutex_unlock(&g_auth_apk_mtx);
+		return false;
+	}
+	p = g_auth_pkglist_buf;
+	end = g_auth_pkglist_buf + g_auth_pkglist_len;
+	while (p < end) {
+		const char *nl = memchr(p, '\n', (size_t)(end - p));
+		const char *lend = nl ? nl : end;
+		const char *sp1 = memchr(p, ' ', (size_t)(lend - p));
+		if (sp1 && sp1 > p && sp1 + 1 < lend) {
+			const char *uid_s = sp1 + 1;
+			const char *sp2 = memchr(uid_s, ' ', (size_t)(lend - uid_s));
+			size_t ulen = sp2 ? (size_t)(sp2 - uid_s) : (size_t)(lend - uid_s);
+			u64 parsed_uid = 0;
+			if (df_auth_parse_u64(uid_s, ulen, &parsed_uid) && (uid_t)parsed_uid == uid) {
+				size_t plen = (size_t)(sp1 - p);
+				if (plen > 0 && plen < sizeof(first_pkg)) {
+					char cand[96];
+					u64 vcode = 0;
+					const char *q = sp2 ? sp2 + 1 : lend;
+					int field = 2;
+					unsigned long flags;
+					bool in_rule = false;
+					u32 i;
+
+					memcpy(cand, p, plen);
+					cand[plen] = '\0';
+					/* Field 7 (0-indexed): versionCode in Android packages.list */
+					while (q < lend && field < 7) {
+						const char *nsp = memchr(q, ' ', (size_t)(lend - q));
+						if (!nsp) {
+							q = lend;
+							break;
+						}
+						q = nsp + 1;
+						field++;
+					}
+					if (field == 7 && q < lend) {
+						const char *vend = memchr(q, ' ', (size_t)(lend - q));
+						size_t vlen = vend ? (size_t)(vend - q) : (size_t)(lend - q);
+						df_auth_parse_u64(q, vlen, &vcode);
+					}
+					read_lock_irqsave(&g_auth_lock, flags);
+					for (i = 0; i < g_auth_rule_count; i++) {
+						if (strcmp(g_auth_rules[i].pkg, cand) == 0) {
+							in_rule = true;
+							break;
+						}
+					}
+					read_unlock_irqrestore(&g_auth_lock, flags);
+					if (in_rule) {
+						strscpy(out_pkg, cand, out_sz);
+						if (out_ver)
+							*out_ver = (u32)vcode;
+						if (out_in_rules)
+							*out_in_rules = true;
+						matched_rule = true;
+						found_any = true;
+						break;
+					}
+					if (!found_any) {
+						strscpy(first_pkg, cand, sizeof(first_pkg));
+						first_ver = (u32)vcode;
+						found_any = true;
+					}
+				}
+			}
+		}
+		if (!nl)
+			break;
+		p = nl + 1;
+	}
+	mutex_unlock(&g_auth_apk_mtx);
+
+	if (!matched_rule && found_any) {
+		strscpy(out_pkg, first_pkg, out_sz);
+		if (out_ver)
+			*out_ver = first_ver;
+	}
+	return found_any;
+}
+
+/* Find running base.apk struct file * matching exact owner_pkg from task or up to 4 same-uid ancestors */
+static struct file *df_find_task_base_apk_for_pkg(uid_t uid, const char *want_pkg)
 {
 	struct task_struct *t = current;
 	struct file *found = NULL;
 	char *pbuf;
+	char vma_pkg[96];
 	int depth;
 
 	pbuf = kmalloc(512, GFP_KERNEL);
@@ -747,7 +907,8 @@ static struct file *df_find_task_base_apk(uid_t uid, char *out_pkg, size_t out_s
 					dp = d_path(&vma->vm_file->f_path, pbuf, 512);
 					if (IS_ERR(dp))
 						continue;
-					if (df_extract_pkg_from_apk_path(dp, out_pkg, out_sz)) {
+					if (df_extract_pkg_from_apk_path(dp, vma_pkg, sizeof(vma_pkg)) &&
+					    strcmp(vma_pkg, want_pkg) == 0) {
 						found = get_file(vma->vm_file);
 						break;
 					}
@@ -781,6 +942,8 @@ static struct file *df_find_task_base_apk(uid_t uid, char *out_pkg, size_t out_s
 static bool df_auth_check_app_caps_ex(uid_t uid, u32 *out_caps, bool record_deny, bool *out_found_apk)
 {
 	char pkg[96];
+	u32 pkg_ver = 0;
+	bool in_rules = false;
 	u8 cert_sha256[32];
 	struct file *apk_file = NULL;
 	struct inode *ino_ptr;
@@ -803,10 +966,33 @@ static bool df_auth_check_app_caps_ex(uid_t uid, u32 *out_caps, bool record_deny
 	cur_gen = g_auth_gen;
 	read_unlock_irqrestore(&g_auth_lock, flags);
 
-	apk_file = df_find_task_base_apk(uid, pkg, sizeof(pkg));
+	/* 1) Resolve unforgeable uid -> owner packageName + versionCode from /data/system/packages.list */
+	if (!df_auth_lookup_uid_pkg(uid, pkg, sizeof(pkg), &pkg_ver, &in_rules)) {
+		if (record_deny)
+			df_auth_record_deny(uid, 306, "pkglist_miss", NULL);
+		return false;
+	}
+	if (!in_rules) {
+		write_lock_irqsave(&g_auth_lock, flags);
+		if (g_auth_gen == cur_gen) {
+			struct df_uid_dec_slot *ds = &g_auth_uid_dec[uid & (DF_UID_DEC_SLOTS - 1U)];
+			ds->valid = 1;
+			ds->uid = uid;
+			ds->gen = cur_gen;
+			ds->caps = DF_CAPS_NONE;
+			ds->exp_ktime = k_now + 30ULL;
+		}
+		write_unlock_irqrestore(&g_auth_lock, flags);
+		if (record_deny)
+			df_auth_record_deny(uid, 304, pkg, NULL);
+		return false;
+	}
+
+	/* 2) Locate THIS package's own base.apk VMA (skips icon-loaded third-party APKs) */
+	apk_file = df_find_task_base_apk_for_pkg(uid, pkg);
 	if (!apk_file) {
 		if (record_deny)
-			df_auth_record_deny(uid, 301, "no_base_apk", NULL);
+			df_auth_record_deny(uid, 301, pkg, NULL);
 		return false;
 	}
 	if (out_found_apk)
@@ -853,7 +1039,8 @@ static bool df_auth_check_app_caps_ex(uid_t uid, u32 *out_caps, bool record_deny
 		cur_gen = g_auth_gen;
 		for (i = 0; i < g_auth_rule_count; i++) {
 			if (strcmp(g_auth_rules[i].pkg, pkg) == 0 &&
-			    memcmp(g_auth_rules[i].cert_sha256, cert_sha256, 32) == 0) {
+			    memcmp(g_auth_rules[i].cert_sha256, cert_sha256, 32) == 0 &&
+			    (g_auth_rules[i].min_ver == 0 || pkg_ver == 0 || pkg_ver >= g_auth_rules[i].min_ver)) {
 				if (g_auth_rules[i].caps > matched_caps)
 					matched_caps = g_auth_rules[i].caps;
 			}
