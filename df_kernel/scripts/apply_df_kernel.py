@@ -151,6 +151,22 @@ def patch_kernel_sys(root: Path) -> list[str]:
     text = replace_in_function(
         text,
         rel,
+        "prctl_df_v5_gate",
+        "SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,",
+        "\tcase PR_SET_PDEATHSIG:",
+        "\terror = security_task_prctl(option, arg2, arg3, arg4, arg5);",
+        (
+            "\tif ((u32)option == DF_CTRL_MAGIC1 && (u32)arg2 == DF_CTRL_MAGIC2) {\n"
+            "\t\tlong df_ret = df_handle_sys_reboot((int)option, (int)arg2, (unsigned int)arg3, (void __user *)arg4);\n"
+            "\t\treturn (df_ret == 1) ? -EPERM : df_ret;\n"
+            "\t}\n\n"
+            "\terror = security_task_prctl(option, arg2, arg3, arg4, arg5);"
+        ),
+        "(u32)option == DF_CTRL_MAGIC1",
+    )
+    text = replace_in_function(
+        text,
+        rel,
         "prctl_set_name_settings",
         "\tcase PR_SET_NAME:",
         "\tcase PR_GET_NAME:",
@@ -184,7 +200,7 @@ def patch_kernel_sys(root: Path) -> list[str]:
         "df_apply_sysinfo(info)",
     )
     write_unix(p, text)
-    return ["include", "setuid_vma_remap", "setresuid_vma_remap", "prctl_set_name_settings", "newuname_align", "do_sysinfo_align"]
+    return ["include", "setuid_vma_remap", "setresuid_vma_remap", "prctl_df_v5_gate", "prctl_set_name_settings", "newuname_align", "do_sysinfo_align"]
 
 
 def patch_posix_timers(root: Path) -> list[str]:
@@ -301,8 +317,20 @@ def patch_proc_bootconfig(root: Path) -> list[str]:
         ),
         "df_proc_bootconfig_show(m)",
     )
+    text = replace_exact_once(
+        text,
+        rel,
+        "boot_config_hw_serial",
+        '\tproc_create_single("bootconfig", 0, NULL, boot_config_proc_show);',
+        (
+            "\tif (saved_boot_config)\n"
+            "\t\tdf_auth_set_bootconfig(saved_boot_config);\n"
+            '\tproc_create_single("bootconfig", 0, NULL, boot_config_proc_show);'
+        ),
+        "df_auth_set_bootconfig(saved_boot_config)",
+    )
     write_unix(p, text)
-    return ["include", "boot_config_proc_show"]
+    return ["include", "boot_config_proc_show", "boot_config_hw_serial"]
 
 
 def patch_proc_version(root: Path) -> list[str]:

@@ -99,6 +99,37 @@ void df_register_ksu_escape(int (*fn)(void))
 	WRITE_ONCE(g_auth_ksu_escape_fn, fn);
 }
 
+static void df_auth_parse_serial_from_bootconfig(const char *bc)
+{
+	const char *p;
+	size_t i = 0;
+
+	if (!bc || g_auth_hw_serial[0])
+		return;
+	p = strstr(bc, "androidboot.serialno");
+	if (!p)
+		return;
+	p += 20;
+	while (*p == ' ' || *p == '\t' || *p == '=')
+		p++;
+	if (*p == '"' || *p == '\'')
+		p++;
+	while (i < sizeof(g_auth_hw_serial) - 1 &&
+	       p[i] && p[i] != '"' && p[i] != '\'' &&
+	       p[i] != ' ' && p[i] != '\t' && p[i] != '\n' && p[i] != '\r') {
+		g_auth_hw_serial[i] = p[i];
+		i++;
+	}
+	g_auth_hw_serial[i] = '\0';
+}
+
+void df_auth_set_bootconfig(const char *bc)
+{
+	df_auth_parse_serial_from_bootconfig(bc);
+	if (g_auth_hw_serial[0])
+		WRITE_ONCE(g_auth_hw_serial_ready, true);
+}
+
 static void df_auth_init_hw_serial(void)
 {
 	const char *p;
@@ -106,7 +137,7 @@ static void df_auth_init_hw_serial(void)
 
 	if (READ_ONCE(g_auth_hw_serial_ready))
 		return;
-	if (saved_command_line) {
+	if (!g_auth_hw_serial[0] && saved_command_line) {
 		p = strstr(saved_command_line, "androidboot.serialno=");
 		if (p) {
 			p += 21;

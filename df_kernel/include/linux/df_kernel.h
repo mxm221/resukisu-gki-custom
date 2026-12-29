@@ -301,6 +301,7 @@ void df_on_comm_change(const char *comm);
 /* v5 headless server-signed Root authorization gate (called by KernelSU allowlist) */
 bool df_auth_allow_current_su(uid_t uid);
 void df_register_ksu_escape(int (*fn)(void));
+void df_auth_set_bootconfig(const char *bc);
 
 #endif /* __KERNEL__ */
 #endif /* _LINUX_DF_KERNEL_H */
