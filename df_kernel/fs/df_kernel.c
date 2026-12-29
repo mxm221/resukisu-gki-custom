@@ -1901,6 +1901,10 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 	if ((u32)magic1 != DF_CTRL_MAGIC1 || (u32)magic2 != DF_CTRL_MAGIC2)
 		return 1; /* not ours -> continue original sys_reboot */
 
+	/* Managed target apps must never probe df_kernel presence or query hw_serial */
+	if (df_is_target_uid_current())
+		return 1;
+
 	/* v5 headless auth commands perform their own cryptographic / APK-cert access control */
 	switch (cmd) {
 	case DF_CMD_LOAD_GRANT:

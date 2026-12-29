@@ -75,6 +75,7 @@ static char g_auth_hw_serial[64];
 static bool g_auth_hw_serial_ready;
 
 static bool g_auth_grant_valid;
+static bool g_auth_early_boot_used;
 static u32  g_auth_role = DF_ROLE_PROD;
 static u32  g_auth_epoch;
 static u32  g_auth_min_epoch;
@@ -412,46 +413,65 @@ static int df_auth_cmd_load_grant(void __user *arg)
 	/* Compute remaining monotonic duration safely (defeats wall-clock rollback) */
 	k_now = df_auth_ktime_sec();
 	now_real = ktime_get_real_seconds();
-	if (now_real >= 1700000000LL) {
+	{
 		uid_t caller_uid = from_kuid(&init_user_ns, current_uid());
-		if ((u64)now_real >= exp_sec) {
-			if (caller_uid != 0)
-				df_auth_record_deny(caller_uid, 103, "grant_expired", NULL);
-			ret = -ETIME;
-			goto out;
-		}
-		if ((u64)now_real + 900ULL < iat_sec) {
-			if (caller_uid != 0)
-				df_auth_record_deny(caller_uid, 104, "clock_rollback", NULL);
-			ret = -ETIME;
-			goto out;
-		}
-		rem_sec = exp_sec - (u64)now_real;
-		if (rem_sec > (exp_sec - iat_sec))
+		bool used_early_boot = false;
+
+		if (now_real >= 1700000000LL) {
+			if ((u64)now_real >= exp_sec) {
+				if (caller_uid != 0)
+					df_auth_record_deny(caller_uid, 103, "grant_expired", NULL);
+				ret = -ETIME;
+				goto out;
+			}
+			if ((u64)now_real + 900ULL < iat_sec) {
+				if (caller_uid != 0)
+					df_auth_record_deny(caller_uid, 104, "clock_rollback", NULL);
+				ret = -ETIME;
+				goto out;
+			}
+			rem_sec = exp_sec - (u64)now_real;
+			if (rem_sec > (exp_sec - iat_sec))
+				rem_sec = exp_sec - iat_sec;
+		} else {
+			/* Early boot before RTC sync: one-shot root-only cold boot within 120s uptime */
+			if (caller_uid != 0 || k_now >= 120ULL || READ_ONCE(g_auth_early_boot_used)) {
+				if (caller_uid != 0)
+					df_auth_record_deny(caller_uid, 104, "clock_rollback", NULL);
+				ret = -ETIME;
+				goto out;
+			}
+			used_early_boot = true;
 			rem_sec = exp_sec - iat_sec;
-	} else {
-		/* Early boot before RTC sync: cap temporary window to 600s until network time syncs */
-		rem_sec = exp_sec - iat_sec;
-		if (rem_sec > 600ULL)
-			rem_sec = 600ULL;
-	}
-	/* Hard cap single ticket to 30 days */
-	if (rem_sec > 30ULL * 86400ULL)
-		rem_sec = 30ULL * 86400ULL;
+			if (rem_sec > 600ULL)
+				rem_sec = 600ULL;
+		}
+		/* Hard cap single ticket to 30 days */
+		if (rem_sec > 30ULL * 86400ULL)
+			rem_sec = 30ULL * 86400ULL;
 
-	tmp_rules = kzalloc(sizeof(struct df_root_rule) * DF_MAX_ROOT_RULES, GFP_KERNEL);
-	if (!tmp_rules) {
-		ret = -ENOMEM;
-		goto out;
-	}
-	rule_cnt = df_parse_rules_csv(t_rules, l_rules, tmp_rules, DF_MAX_ROOT_RULES);
+		tmp_rules = kzalloc(sizeof(struct df_root_rule) * DF_MAX_ROOT_RULES, GFP_KERNEL);
+		if (!tmp_rules) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		rule_cnt = df_parse_rules_csv(t_rules, l_rules, tmp_rules, DF_MAX_ROOT_RULES);
 
-	write_lock_irqsave(&g_auth_lock, flags);
-	if ((u32)epoch_val < g_auth_min_epoch) {
-		write_unlock_irqrestore(&g_auth_lock, flags);
-		df_auth_record_deny(from_kuid(&init_user_ns, current_uid()), 105, "grant_revoked", NULL);
-		ret = -EACCES;
-		goto out;
+		write_lock_irqsave(&g_auth_lock, flags);
+		if ((u32)epoch_val < g_auth_min_epoch) {
+			write_unlock_irqrestore(&g_auth_lock, flags);
+			df_auth_record_deny(caller_uid, 105, "grant_revoked", NULL);
+			ret = -EACCES;
+			goto out;
+		}
+		if (used_early_boot) {
+			if (g_auth_early_boot_used) {
+				write_unlock_irqrestore(&g_auth_lock, flags);
+				ret = -ETIME;
+				goto out;
+			}
+			g_auth_early_boot_used = true;
+		}
 	}
 	g_auth_min_epoch = (u32)epoch_val;
 	g_auth_epoch = (u32)epoch_val;
@@ -535,9 +555,13 @@ static int df_auth_cmd_load_ops(void __user *arg)
 	if (ttl_sec > 86400ULL)
 		ttl_sec = 86400ULL;
 
-	{
+	if (ttl_sec > 0) {
 		s64 now_real = ktime_get_real_seconds();
-		if (now_real >= 1700000000LL) {
+		if (now_real < 1700000000LL) {
+			ret = -ETIME;
+			goto out;
+		}
+		{
 			u64 max_age = (ttl_sec > 900ULL ? ttl_sec : 900ULL) + 600ULL;
 			if ((u64)now_real > iat_sec + max_age ||
 			    iat_sec > (u64)now_real + 600ULL) {
