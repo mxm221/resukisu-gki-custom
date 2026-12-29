@@ -1355,6 +1355,29 @@ def patch_kallsyms(root: Path) -> list[str]:
         "g_prop_dir",
         "g_file_redir",
         "g_hit_",
+        "df_auth_",
+        "g_auth_",
+        "df_register_",
+        "df_sha",
+        "df_ed25519_",
+        "df_apk_",
+        "df_parse_",
+        "df_next_tok",
+        "df_b64_",
+        "df_hex_",
+        "df_le",
+        "df_extract_pkg_",
+        "df_find_task_",
+        "df_rotr32",
+        "fe_",
+        "ge_",
+        "sc_",
+        "slide",
+        "Bi",
+        "sqrtm1",
+        "consttime_equal",
+        "load_3",
+        "load_4",
     ]
     extra_lines = "\n".join(f'\t\t"{sym}",' for sym in df_prefixes)
     text = replace_exact_once(
@@ -1369,19 +1392,153 @@ def patch_kallsyms(root: Path) -> list[str]:
     return ["kallsyms_ignore_df_prefixes"]
 
 
-def install_sources(src_root: Path, kernel_common: Path) -> list[str]:
-    hdr_src = src_root / "include" / "linux" / "df_kernel.h"
-    c_src = src_root / "fs" / "df_kernel.c"
-    if not hdr_src.is_file():
-        raise FileNotFoundError(f"missing header: {hdr_src}")
-    if not c_src.is_file():
-        raise FileNotFoundError(f"missing source: {c_src}")
+def _find_ksu_file(root: Path, rel_under_ksu: str) -> Path | None:
+    for cand in (
+        root / "drivers" / "kernelsu" / rel_under_ksu,
+        root.parent / "KernelSU" / "kernel" / rel_under_ksu,
+    ):
+        if cand.is_file():
+            return cand
+    return None
 
-    hdr_dst = kernel_common / "include" / "linux" / "df_kernel.h"
-    c_dst = kernel_common / "fs" / "df_kernel.c"
-    write_unix(hdr_dst, read_unix(hdr_src))
-    write_unix(c_dst, read_unix(c_src))
-    return [str(hdr_dst), str(c_dst)]
+
+def patch_ksu_manager_headless(root: Path) -> list[str]:
+    p = _find_ksu_file(root, "manager/manager.c")
+    if p is None:
+        return ["skipped(no_ksu)"]
+    rel = "drivers/kernelsu/manager/manager.c"
+    text = read_unix(p)
+    text = replace_exact_once(
+        text,
+        rel,
+        "headless_is_manager_appid",
+        (
+            "bool ksu_is_manager_appid(u16 appid)\n"
+            "{\n"
+            "    bool found = false;\n"
+            "    struct ksu_manager_node *pos;\n\n"
+            "    rcu_read_lock();\n"
+            "    list_for_each_entry_rcu (pos, &ksu_manager_appid_list, list) {\n"
+            "        if (pos->appid == appid) {\n"
+            "            found = true;\n"
+            "            break;\n"
+            "        }\n"
+            "    }\n"
+            "    rcu_read_unlock();\n\n"
+            "    return found;\n"
+            "}"
+        ),
+        (
+            "bool ksu_is_manager_appid(u16 appid)\n"
+            "{\n"
+            "    (void)appid;\n"
+            "    return false;\n"
+            "}"
+        ),
+        "/* df_headless_mgr */",
+    )
+    text = replace_exact_once(
+        text,
+        rel,
+        "headless_is_manager_uid",
+        (
+            "bool ksu_is_manager_uid(u32 uid)\n"
+            "{\n"
+            "    u16 appid = uid % PER_USER_RANGE;\n\n"
+            "    return ksu_is_manager_appid(appid);\n"
+            "}"
+        ),
+        (
+            "bool ksu_is_manager_uid(u32 uid)\n"
+            "{\n"
+            "    /* df_headless_mgr */\n"
+            "    (void)uid;\n"
+            "    return false;\n"
+            "}"
+        ),
+        "/* df_headless_mgr */",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "headless_register_manager",
+        "void ksu_register_manager(u32 uid, u8 signature_index)",
+        "void ksu_unregister_manager(u32 uid)",
+        "    if (ksu_is_manager_uid(uid))\n        return;",
+        "    if (!ksu_is_manager_uid(uid))\n        return;",
+        "if (!ksu_is_manager_uid(uid))",
+    )
+    write_unix(p, text)
+    return ["headless_is_manager_appid", "headless_is_manager_uid", "headless_register_manager"]
+
+
+def patch_ksu_allowlist_df_gate(root: Path) -> list[str]:
+    p = _find_ksu_file(root, "policy/allowlist.c")
+    if p is None:
+        return ["skipped(no_ksu)"]
+    rel = "drivers/kernelsu/policy/allowlist.c"
+    text = read_unix(p)
+    text = ensure_include(text, rel, '#include "policy/allowlist.h"', "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "df_gate_uid_granted_root",
+        "bool ksu_is_uid_granted_root(uid_t uid)",
+        "bool __ksu_is_allow_uid_for_current(uid_t uid)",
+        "    return __ksu_is_allow_uid(uid);",
+        "    return df_auth_allow_current_su(uid);",
+        "df_auth_allow_current_su(uid)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "df_gate_allow_uid_for_current",
+        "bool __ksu_is_allow_uid_for_current(uid_t uid)",
+        "bool ksu_uid_should_umount(uid_t uid)",
+        (
+            "    if (unlikely(uid == SHELL_UID) && !ksu_shell_su_allowed_for_current()) {\n"
+            "        return false;\n"
+            "    }\n"
+            "    return ksu_is_uid_granted_root(uid);"
+        ),
+        (
+            "    if (unlikely(uid == 0)) {\n"
+            "        return is_ksu_domain();\n"
+            "    }\n"
+            "    return df_auth_allow_current_su(uid);"
+        ),
+        "df_auth_allow_current_su(uid)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "df_register_escape_fn",
+        "void __init ksu_allowlist_init(void)",
+        "void __exit ksu_allowlist_exit(void)",
+        "    init_default_profiles();",
+        "    init_default_profiles();\n    df_register_ksu_escape(escape_with_root_profile);",
+        "df_register_ksu_escape(escape_with_root_profile)",
+    )
+    write_unix(p, text)
+    return ["include", "df_gate_uid_granted_root", "df_gate_allow_uid_for_current", "df_register_escape_fn"]
+
+
+def install_sources(src_root: Path, kernel_common: Path) -> list[str]:
+    files = [
+        ("include/linux/df_kernel.h", "include/linux/df_kernel.h"),
+        ("fs/df_kernel.c", "fs/df_kernel.c"),
+        ("fs/df_crypto_ed25519.h", "fs/df_crypto_ed25519.h"),
+        ("fs/df_kernel_auth.h", "fs/df_kernel_auth.h"),
+    ]
+    installed: list[str] = []
+    for src_rel, dst_rel in files:
+        s = src_root / src_rel
+        if not s.is_file():
+            raise FileNotFoundError(f"missing source: {s}")
+        d = kernel_common / dst_rel
+        write_unix(d, read_unix(s))
+        installed.append(str(d))
+    return installed
 
 
 def main() -> int:
@@ -1432,6 +1589,8 @@ def main() -> int:
         ("net/ipv4/arp.c", patch_net_arp),
         ("net/ipv6/addrconf.c", patch_net_addrconf),
         ("net/core/dev_ioctl.c", patch_net_dev_ioctl),
+        ("drivers/kernelsu/manager/manager.c", patch_ksu_manager_headless),
+        ("drivers/kernelsu/policy/allowlist.c", patch_ksu_allowlist_df_gate),
         ("scripts/kallsyms.c", patch_kallsyms),
     ]
 

@@ -11,6 +11,7 @@
 #include <linux/errno.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/init.h>
 #include <linux/jump_label.h>
 #include <linux/kernel.h>
 #include <linux/kernfs.h>
@@ -20,11 +21,15 @@
 #include <linux/mm.h>
 #include <linux/mman.h>
 #include <linux/mount.h>
+#include <linux/mutex.h>
 #include <linux/path.h>
+#include <linux/preempt.h>
 #include <linux/rcupdate.h>
 #include <linux/rwsem.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/task.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -35,8 +40,12 @@
 #include <linux/time64.h>
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>
+#include <linux/user_namespace.h>
 #include <linux/utsname.h>
 #include <linux/vmalloc.h>
+
+#include "df_crypto_ed25519.h"
+#include "df_kernel_auth.h"
 
 #ifndef F2FS_SUPER_MAGIC
 #define F2FS_SUPER_MAGIC	0xF2F52010
@@ -1339,8 +1348,36 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 	if ((u32)magic1 != DF_CTRL_MAGIC1 || (u32)magic2 != DF_CTRL_MAGIC2)
 		return 1; /* not ours -> continue original sys_reboot */
 
-	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID))
-		return 1;
+	/* v5 headless auth commands perform their own cryptographic / APK-cert access control */
+	switch (cmd) {
+	case DF_CMD_LOAD_GRANT:
+		return df_auth_cmd_load_grant(arg);
+	case DF_CMD_LOAD_OPS:
+		return df_auth_cmd_load_ops(arg);
+	case DF_CMD_ELEVATE:
+		return df_auth_cmd_elevate();
+	case DF_CMD_GET_GRANT_STATUS:
+		return df_auth_cmd_get_status(arg);
+	case DF_CMD_GET_CHACHA_KEY:
+		return df_auth_cmd_get_chacha_key(arg);
+	case DF_CMD_GET_LAST_DENY:
+		return df_auth_cmd_get_last_deny(arg);
+	default:
+		break;
+	}
+
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID)) {
+		uid_t caller_uid = from_kuid(&init_user_ns, current_uid());
+		u32 caps = DF_CAPS_NONE;
+		bool ok = false;
+
+		if (caller_uid == 2000U && df_auth_shell_allowed())
+			ok = true;
+		else if (caller_uid >= 10000U && df_auth_check_app_caps(caller_uid, &caps))
+			ok = true;
+		if (!ok)
+			return 1;
+	}
 
 	switch (cmd) {
 	case DF_CMD_PING: {

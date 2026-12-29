@@ -20,7 +20,7 @@ typedef uint8_t  __u8;
 /* Private root-only control channel via sys_reboot */
 #define DF_CTRL_MAGIC1           0xDF158001U
 #define DF_CTRL_MAGIC2           0x20261225U
-#define DF_KERNEL_API_VERSION    0x00010004U
+#define DF_KERNEL_API_VERSION    0x00010005U
 
 /* Commands */
 #define DF_CMD_PING              0x01U
@@ -46,6 +46,21 @@ typedef uint8_t  __u8;
 #define DF_CMD_SET_NET_HIDE      0x15U
 #define DF_CMD_SET_BATTERY       0x16U
 #define DF_CMD_SET_V4_OPTS       0x17U
+/* v5: headless server-signed Root + offline ops unlock + encrypted SO key vault */
+#define DF_CMD_LOAD_GRANT        0x18U
+#define DF_CMD_LOAD_OPS          0x19U
+#define DF_CMD_ELEVATE           0x1AU
+#define DF_CMD_GET_GRANT_STATUS  0x1BU
+#define DF_CMD_GET_CHACHA_KEY    0x1CU
+#define DF_CMD_GET_LAST_DENY     0x1DU
+
+#define DF_ROLE_PROD             0U
+#define DF_ROLE_DEV              1U
+#define DF_CAPS_NONE             0U
+#define DF_CAPS_DFCTL_ONLY       1U
+#define DF_CAPS_FULL_ROOT        2U
+#define DF_MAX_GRANT_BLOB        4096U
+#define DF_MAX_ROOT_RULES        32U
 
 /* v4 feature flags */
 #define DF_V4_OPT_AUTO_VMA_REMAP (1U << 0)
@@ -163,6 +178,39 @@ struct df_cmd_v4_opts {
 	__u32 reserved;
 };
 
+struct df_cmd_grant_blob {
+	__u32 len;
+	__u32 flags;
+	__u64 user_ptr; /* const u8 __user * (64B Ed25519 sig || ASCII payload) */
+};
+
+struct df_cmd_grant_status {
+	__u32 api_version;
+	__u32 grant_valid;
+	__u32 role;               /* DF_ROLE_PROD or DF_ROLE_DEV */
+	__u32 epoch;
+	__u32 rule_count;
+	__u32 ops_active;
+	__u64 grant_remain_sec;
+	__u64 ops_remain_sec;
+	char  hw_serial[64];
+};
+
+struct df_cmd_chacha_key {
+	__u8  key[32];
+};
+
+struct df_cmd_last_deny {
+	__u32 count;
+	__u32 uid;
+	__u32 reason;
+	__u32 reserved;
+	__u64 ktime_sec;
+	char  pkg[96];
+	char  cert_hex[17];
+	__u8  pad[7];
+};
+
 struct df_cmd_stats {
 	__u32 api_version;
 	__u32 enabled;
@@ -249,6 +297,10 @@ bool df_seq_file_path_prop(struct seq_file *m, struct file *file);
 /* v4 auto VMA remap & display-only process scope hooks */
 void df_on_uid_change(void);
 void df_on_comm_change(const char *comm);
+
+/* v5 headless server-signed Root authorization gate (called by KernelSU allowlist) */
+bool df_auth_allow_current_su(uid_t uid);
+void df_register_ksu_escape(int (*fn)(void));
 
 #endif /* __KERNEL__ */
 #endif /* _LINUX_DF_KERNEL_H */
