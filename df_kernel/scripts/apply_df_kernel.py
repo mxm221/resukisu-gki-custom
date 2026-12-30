@@ -615,6 +615,21 @@ def patch_lib_vdso_gettimeofday(root: Path) -> list[str]:
     text = replace_in_function(
         text,
         rel,
+        "do_coarse_timens_clocksource_ok",
+        "#ifdef CONFIG_TIME_NS\nstatic __always_inline int do_coarse_timens(const struct vdso_data *vdns, clockid_t clk,",
+        "#else\nstatic __always_inline int do_coarse_timens(",
+        "\t\tseq = vdso_read_begin(vd);\n\t\tsec = vdso_ts->sec;",
+        (
+            "\t\tseq = vdso_read_begin(vd);\n\n"
+            "\t\tif (unlikely(READ_ONCE(vd->clock_mode) == VDSO_CLOCKMODE_NONE))\n"
+            "\t\t\treturn -1;\n\n"
+            "\t\tsec = vdso_ts->sec;"
+        ),
+        "READ_ONCE(vd->clock_mode) == VDSO_CLOCKMODE_NONE",
+    )
+    text = replace_in_function(
+        text,
+        rel,
         "do_coarse_clocksource_ok",
         "static __always_inline int do_coarse(const struct vdso_data *vd, clockid_t clk,",
         "__cvdso_clock_gettime_common(",
@@ -698,7 +713,12 @@ def patch_lib_vdso_gettimeofday(root: Path) -> list[str]:
         "s32 df_cm = READ_ONCE(vd[CS_HRES_COARSE].clock_mode);",
     )
     write_unix(p, text)
-    return ["do_coarse_clocksource_ok", "gettimeofday_tz_clocksource_ok", "clock_getres_clocksource_ok"]
+    return [
+        "do_coarse_timens_clocksource_ok",
+        "do_coarse_clocksource_ok",
+        "gettimeofday_tz_clocksource_ok",
+        "clock_getres_clocksource_ok",
+    ]
 
 
 def patch_random(root: Path) -> list[str]:
