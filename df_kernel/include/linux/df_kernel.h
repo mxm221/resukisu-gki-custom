@@ -20,7 +20,7 @@ typedef uint8_t  __u8;
 /* Private control channel via sys_prctl (and legacy sys_reboot) */
 #define DF_CTRL_MAGIC1           0xDF158001U
 #define DF_CTRL_MAGIC2           0x20261225U
-#define DF_KERNEL_API_VERSION    0x0001000AU /* v5.9 */
+#define DF_KERNEL_API_VERSION    0x0001000BU /* v5.10 */
 
 /* Commands */
 #define DF_CMD_PING              0x01U

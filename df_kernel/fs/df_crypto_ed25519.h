@@ -3255,6 +3255,22 @@ static int consttime_equal(const unsigned char *x, const unsigned char *y) {
     return !r;
 }
 
+/* RFC 8032 section 5.1.7: verify canonical 0 <= S < L (little-endian) */
+static int df_ed25519_s_lt_l(const unsigned char s[32]) {
+    static const unsigned char order_l[32] = {
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
+        0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10
+    };
+    int i;
+    for (i = 31; i >= 0; i--) {
+        if (s[i] < order_l[i]) return 1;
+        if (s[i] > order_l[i]) return 0;
+    }
+    return 0;
+}
+
 static int df_ed25519_verify(const unsigned char *signature, const unsigned char *message, size_t message_len, const unsigned char *public_key) {
     unsigned char h[64];
     unsigned char checker[32];
@@ -3262,7 +3278,7 @@ static int df_ed25519_verify(const unsigned char *signature, const unsigned char
     ge_p3 A;
     ge_p2 R;
 
-    if (signature[63] & 224) {
+    if (!df_ed25519_s_lt_l(signature + 32)) {
         return 0;
     }
 
@@ -3375,7 +3391,8 @@ static int df_b64_val(char c) {
 }
 
 static int df_b64_decode(const char *s, size_t slen, uint8_t *out, size_t outmax) {
-    int acc = 0, bits = 0;
+    uint32_t acc = 0;
+    int bits = 0;
     size_t i, n = 0;
     for (i = 0; i < slen; i++) {
         char c = s[i];
@@ -3383,12 +3400,13 @@ static int df_b64_decode(const char *s, size_t slen, uint8_t *out, size_t outmax
         if (c == '=' || c == '\0') break;
         v = df_b64_val(c);
         if (v < 0) return -1;
-        acc = (acc << 6) | v;
+        acc = (acc << 6) | (uint32_t)v;
         bits += 6;
         if (bits >= 8) {
             bits -= 8;
             if (n >= outmax) return -1;
-            out[n++] = (uint8_t)((acc >> bits) & 0xff);
+            out[n++] = (uint8_t)((acc >> (unsigned int)bits) & 0xffU);
+            acc &= (1U << (unsigned int)bits) - 1U;
         }
     }
     return (int)n;

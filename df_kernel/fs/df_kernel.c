@@ -26,6 +26,7 @@
 #include <linux/mman.h>
 #include <linux/mount.h>
 #include <linux/mutex.h>
+#include <linux/namei.h>
 #include <linux/path.h>
 #include <linux/preempt.h>
 #include <linux/rcupdate.h>
@@ -48,6 +49,7 @@
 #include <linux/utsname.h>
 #include <linux/vmalloc.h>
 
+#include "internal.h"
 #include "df_crypto_ed25519.h"
 #include "df_kernel_auth.h"
 
@@ -147,8 +149,12 @@ static u32 g_v4_opts;
 
 #define DF_MAX_PROP_ONLY_PIDS	16U
 #define DF_MAX_VMA_REMAP_SLOTS	256U
+struct df_prop_only_entry {
+	u32 tgid;
+	u64 start_boottime;
+};
 static DEFINE_SPINLOCK(g_prop_only_lock);
-static u32 g_prop_only_tgids[DF_MAX_PROP_ONLY_PIDS];
+static struct df_prop_only_entry g_prop_only_tgids[DF_MAX_PROP_ONLY_PIDS];
 static u32 g_prop_only_head;
 
 static bool g_boot_id_valid;
@@ -181,18 +187,36 @@ static atomic64_t g_hit_stat = ATOMIC64_INIT(0);
 static atomic64_t g_hit_battery = ATOMIC64_INIT(0);
 static atomic64_t g_hit_vma_remap = ATOMIC64_INIT(0);
 
+static u64 df_is_prop_only_boottime(void)
+{
+	struct task_struct *leader;
+	u64 bt = 0;
+
+	rcu_read_lock();
+	leader = READ_ONCE(current->group_leader);
+	if (leader)
+		bt = READ_ONCE(leader->start_boottime);
+	rcu_read_unlock();
+	return bt;
+}
+
 static bool df_is_prop_only_pid_current(void)
 {
 	u32 tgid = (u32)task_tgid_nr(current);
+	u64 bt;
 	u32 i;
 	unsigned long flags;
 	bool found = false;
 
 	if (!tgid)
 		return false;
+	bt = df_is_prop_only_boottime();
+	if (!bt)
+		return false;
 	spin_lock_irqsave(&g_prop_only_lock, flags);
 	for (i = 0; i < DF_MAX_PROP_ONLY_PIDS; i++) {
-		if (g_prop_only_tgids[i] == tgid) {
+		if (g_prop_only_tgids[i].tgid == tgid &&
+		    g_prop_only_tgids[i].start_boottime == bt) {
 			found = true;
 			break;
 		}
@@ -204,20 +228,32 @@ static bool df_is_prop_only_pid_current(void)
 static bool df_add_prop_only_pid_current(void)
 {
 	u32 tgid = (u32)task_tgid_nr(current);
-	u32 i;
+	u64 bt;
+	u32 i, slot;
 	unsigned long flags;
 	bool added = false;
 
 	if (!tgid)
 		return false;
+	bt = df_is_prop_only_boottime();
+	if (!bt)
+		return false;
 	spin_lock_irqsave(&g_prop_only_lock, flags);
 	for (i = 0; i < DF_MAX_PROP_ONLY_PIDS; i++) {
-		if (g_prop_only_tgids[i] == tgid) {
+		if (g_prop_only_tgids[i].tgid == tgid) {
+			if (g_prop_only_tgids[i].start_boottime == bt) {
+				spin_unlock_irqrestore(&g_prop_only_lock, flags);
+				return false;
+			}
+			/* Recycled PID with new start_boottime: overwrite stale entry in place */
+			g_prop_only_tgids[i].start_boottime = bt;
 			spin_unlock_irqrestore(&g_prop_only_lock, flags);
-			return false;
+			return true;
 		}
 	}
-	g_prop_only_tgids[g_prop_only_head % DF_MAX_PROP_ONLY_PIDS] = tgid;
+	slot = g_prop_only_head % DF_MAX_PROP_ONLY_PIDS;
+	g_prop_only_tgids[slot].tgid = tgid;
+	g_prop_only_tgids[slot].start_boottime = bt;
 	g_prop_only_head++;
 	added = true;
 	spin_unlock_irqrestore(&g_prop_only_lock, flags);
@@ -1581,7 +1617,50 @@ bool df_kernfs_should_filter_child(struct kernfs_node *parent, struct kernfs_nod
 
 /* ==================== path rules & property redirection ==================== */
 
-/* Lexically canonicalize absolute path: collapse '//', '/./', and resolve '/../' */
+#define DF_MAX_VFS_RESOLVE_PIDS	32U
+static DEFINE_SPINLOCK(g_df_vfs_res_lock);
+static pid_t g_df_vfs_res_pids[DF_MAX_VFS_RESOLVE_PIDS];
+
+static bool df_resolve_vfs_enter(pid_t pid)
+{
+	unsigned long flags;
+	u32 i, free_slot = DF_MAX_VFS_RESOLVE_PIDS;
+	bool ok = false;
+
+	spin_lock_irqsave(&g_df_vfs_res_lock, flags);
+	for (i = 0; i < DF_MAX_VFS_RESOLVE_PIDS; i++) {
+		if (g_df_vfs_res_pids[i] == pid) {
+			spin_unlock_irqrestore(&g_df_vfs_res_lock, flags);
+			return false;
+		}
+		if (free_slot == DF_MAX_VFS_RESOLVE_PIDS && g_df_vfs_res_pids[i] == 0)
+			free_slot = i;
+	}
+	if (free_slot < DF_MAX_VFS_RESOLVE_PIDS) {
+		g_df_vfs_res_pids[free_slot] = pid;
+		ok = true;
+	}
+	spin_unlock_irqrestore(&g_df_vfs_res_lock, flags);
+	return ok;
+}
+
+static void df_resolve_vfs_exit(pid_t pid)
+{
+	unsigned long flags;
+	u32 i;
+
+	spin_lock_irqsave(&g_df_vfs_res_lock, flags);
+	for (i = 0; i < DF_MAX_VFS_RESOLVE_PIDS; i++) {
+		if (g_df_vfs_res_pids[i] == pid) {
+			g_df_vfs_res_pids[i] = 0;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&g_df_vfs_res_lock, flags);
+}
+
+/* Lexically canonicalize absolute path: collapse '//', '/./', and resolve '/../'.
+ * Returns NULL on buffer overflow instead of silently truncating trailing segments. */
 static const char *df_norm_path(const char *in, char *buf, size_t bsz, size_t *out_len)
 {
 	size_t oi = 0;
@@ -1590,7 +1669,7 @@ static const char *df_norm_path(const char *in, char *buf, size_t bsz, size_t *o
 	if (!in || bsz < 2) {
 		if (out_len)
 			*out_len = 0;
-		return "";
+		return NULL;
 	}
 	if (in[0] != '/') {
 		if (out_len)
@@ -1631,17 +1710,17 @@ static const char *df_norm_path(const char *in, char *buf, size_t bsz, size_t *o
 			continue;
 		}
 		if (oi > 1) {
-			if (oi + 1 >= bsz)
-				break;
+			if (oi + 1 >= bsz) {
+				if (out_len)
+					*out_len = 0;
+				return NULL;
+			}
 			buf[oi++] = '/';
 		}
 		if (oi + slen >= bsz) {
-			size_t avail = bsz - 1 - oi;
-			if (avail > 0) {
-				memcpy(buf + oi, seg, avail);
-				oi += avail;
-			}
-			break;
+			if (out_len)
+				*out_len = 0;
+			return NULL;
 		}
 		memcpy(buf + oi, seg, slen);
 		oi += slen;
@@ -1654,84 +1733,182 @@ static const char *df_norm_path(const char *in, char *buf, size_t bsz, size_t *o
 	return buf;
 }
 
-/* Resolve relative (dfd, rel) or absolute path to canonical form in caller's stack buffer */
+/* Resolve relative (dfd, rel) or absolute path to canonical form without large stack buffers.
+ * If *alloc_out is non-NULL, caller must kfree(*alloc_out). */
 static const char *df_resolve_at_path(int dfd, const char *path_str,
-				      char *out, size_t out_sz, size_t *out_len)
+				      char **alloc_out, size_t *out_len)
 {
-	char *kbuf, *dp_buf, *joined, *base;
+	char *out_buf = NULL, *dp_buf = NULL, *joined = NULL, *base;
 	const char *res;
-	int n;
+	size_t base_len, path_len, joined_sz;
 
-	if (!path_str || !path_str[0] || out_sz < 2)
+	*alloc_out = NULL;
+	if (out_len)
+		*out_len = 0;
+	if (!path_str || !path_str[0])
 		return NULL;
-	if (path_str[0] == '/')
-		return df_norm_path(path_str, out, out_sz, out_len);
 
-	kbuf = kmalloc(1024, GFP_KERNEL);
-	if (!kbuf)
+	if (path_str[0] == '/') {
+		if (!strstr(path_str, "//") && !strstr(path_str, "/.")) {
+			size_t l = strlen(path_str);
+			if (l <= 1 || path_str[l - 1] != '/') {
+				if (out_len)
+					*out_len = l;
+				return path_str;
+			}
+		}
+		out_buf = kmalloc(PATH_MAX, GFP_KERNEL);
+		if (!out_buf)
+			return NULL;
+		res = df_norm_path(path_str, out_buf, PATH_MAX, out_len);
+		if (!res) {
+			kfree(out_buf);
+			return NULL;
+		}
+		if (res == out_buf)
+			*alloc_out = out_buf;
+		else
+			kfree(out_buf);
+		return res;
+	}
+
+	dp_buf = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!dp_buf)
 		return NULL;
-	dp_buf = kbuf;
-	joined = kbuf + 512;
 
 	if (dfd == AT_FDCWD) {
 		struct path pwd;
 
 		if (!current->fs) {
-			kfree(kbuf);
+			kfree(dp_buf);
 			return NULL;
 		}
 		get_fs_pwd(current->fs, &pwd);
-		base = d_path(&pwd, dp_buf, 512);
+		base = d_path(&pwd, dp_buf, PATH_MAX);
 		path_put(&pwd);
 	} else if (dfd >= 0) {
 		struct fd f = fdget_raw(dfd);
 
 		if (!f.file) {
-			kfree(kbuf);
+			kfree(dp_buf);
 			return NULL;
 		}
-		base = d_path(&f.file->f_path, dp_buf, 512);
+		base = d_path(&f.file->f_path, dp_buf, PATH_MAX);
 		fdput(f);
 	} else {
-		kfree(kbuf);
+		kfree(dp_buf);
 		return NULL;
 	}
 
 	if (IS_ERR(base) || base[0] != '/') {
-		kfree(kbuf);
+		kfree(dp_buf);
 		return NULL;
 	}
-	n = snprintf(joined, 512, "%s/%s", base, path_str);
-	if (n <= 0 || n >= 512) {
-		kfree(kbuf);
+
+	base_len = strlen(base);
+	path_len = strlen(path_str);
+	if (base_len > PATH_MAX || path_len > PATH_MAX) {
+		kfree(dp_buf);
 		return NULL;
 	}
-	res = df_norm_path(joined, out, out_sz, out_len);
+	joined_sz = base_len + 1 + path_len + 1;
+	joined = kmalloc(joined_sz, GFP_KERNEL);
+	out_buf = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!joined || !out_buf) {
+		kfree(joined);
+		kfree(out_buf);
+		kfree(dp_buf);
+		return NULL;
+	}
+	memcpy(joined, base, base_len);
+	joined[base_len] = '/';
+	memcpy(joined + base_len + 1, path_str, path_len + 1);
+	kfree(dp_buf);
+	dp_buf = NULL;
+
+	res = df_norm_path(joined, out_buf, PATH_MAX, out_len);
+	if (!res) {
+		kfree(joined);
+		kfree(out_buf);
+		return NULL;
+	}
 	if (res == joined) {
-		size_t c = (*out_len < out_sz - 1) ? *out_len : (out_sz - 1);
-		memcpy(out, joined, c);
-		out[c] = '\0';
-		*out_len = c;
-		res = out;
+		size_t rlen = out_len ? *out_len : strlen(joined);
+
+		if (rlen >= PATH_MAX) {
+			kfree(joined);
+			kfree(out_buf);
+			if (out_len)
+				*out_len = 0;
+			return NULL;
+		}
+		memcpy(out_buf, joined, rlen + 1);
+		res = out_buf;
 	}
-	kfree(kbuf);
+	kfree(joined);
+	*alloc_out = out_buf;
 	return res;
 }
 
-bool df_should_filter_path_at(int dfd, const char *path_str)
+/* Resolve symlinks and symlink/'..' traversal via VFS lookup to real canonical path.
+ * Only called in sleepable syscall entry with no locks held; caller must kfree(*alloc_out). */
+static const char *df_resolve_vfs_path(int dfd, const char *path_str,
+				       char **alloc_out, size_t *out_len)
 {
-	char norm_buf[512];
-	const char *np;
+	struct path p;
+	pid_t pid;
+	char *kbuf, *dp;
+	int err;
+
+	*alloc_out = NULL;
+	if (out_len)
+		*out_len = 0;
+	if (!path_str || !path_str[0])
+		return NULL;
+	if (in_atomic() || irqs_disabled() || !current->fs)
+		return NULL;
+
+	pid = current->pid;
+	if (!pid || !df_resolve_vfs_enter(pid))
+		return NULL;
+
+	{
+		struct filename *fn = getname_kernel(path_str);
+
+		if (IS_ERR(fn)) {
+			err = PTR_ERR(fn);
+		} else {
+			err = filename_lookup(dfd, fn, LOOKUP_FOLLOW, &p, NULL);
+			putname(fn);
+		}
+	}
+
+	df_resolve_vfs_exit(pid);
+
+	if (err)
+		return NULL;
+
+	kbuf = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!kbuf) {
+		path_put(&p);
+		return NULL;
+	}
+	dp = d_path(&p, kbuf, PATH_MAX);
+	path_put(&p);
+	if (IS_ERR(dp) || dp[0] != '/') {
+		kfree(kbuf);
+		return NULL;
+	}
+	*alloc_out = kbuf;
+	if (out_len)
+		*out_len = strlen(dp);
+	return dp;
+}
+
+static bool df_should_filter_path_resolved(const char *np, size_t plen)
+{
 	u32 cores, i;
-	size_t plen = 0;
 	bool filtered = false;
-
-	if (!path_str || !path_str[0] || !df_is_target_uid_current())
-		return false;
-
-	np = df_resolve_at_path(dfd, path_str, norm_buf, sizeof(norm_buf), &plen);
-	if (!np || np[0] != '/')
-		return false;
 
 	cores = READ_ONCE(g_target_cpu_cores);
 	if (cores && df_is_excess_cpu_path(np, cores)) {
@@ -1761,45 +1938,66 @@ bool df_should_filter_path_at(int dfd, const char *path_str)
 	return filtered;
 }
 
+bool df_should_filter_path_at(int dfd, const char *path_str)
+{
+	char *lex_alloc = NULL, *vfs_alloc = NULL;
+	const char *np, *vp;
+	size_t plen = 0, vlen = 0;
+	bool filtered = false;
+
+	if (!path_str || !path_str[0] || !df_is_target_uid_current())
+		return false;
+	if (!READ_ONCE(g_target_cpu_cores) && !READ_ONCE(g_net_hide_enabled) &&
+	    !READ_ONCE(g_path_rule_count))
+		return false;
+
+	np = df_resolve_at_path(dfd, path_str, &lex_alloc, &plen);
+	if (np && np[0] == '/' && df_should_filter_path_resolved(np, plen)) {
+		kfree(lex_alloc);
+		return true;
+	}
+
+	vp = df_resolve_vfs_path(dfd, path_str, &vfs_alloc, &vlen);
+	if (vp && vp[0] == '/' &&
+	    (!np || vlen != plen || memcmp(vp, np, vlen) != 0)) {
+		filtered = df_should_filter_path_resolved(vp, vlen);
+	}
+	kfree(vfs_alloc);
+	kfree(lex_alloc);
+	return filtered;
+}
+
 bool df_should_filter_path_name(const char *path_str)
 {
 	return df_should_filter_path_at(AT_FDCWD, path_str);
 }
 
-struct filename *df_maybe_redirect_prop_at(int dfd, const char *orig_name)
+static struct filename *df_maybe_redirect_prop_resolved(const char *np, size_t orig_len,
+							bool is_target)
 {
-	char norm_buf[384];
-	char alt[384];
-	const char *np, *rest;
-	size_t orig_len = 0, rest_len;
+	const char *rest;
+	size_t rest_len;
+	char *alt = NULL;
 	struct filename *fn = NULL;
-	bool is_target, is_prop_redir;
 	u32 i;
-
-	if (!orig_name || !orig_name[0])
-		return NULL;
-
-	is_target = df_is_target_uid_current();
-	is_prop_redir = is_target || df_is_prop_redir_current();
-	if (!is_prop_redir)
-		return NULL;
-
-	np = df_resolve_at_path(dfd, orig_name, norm_buf, sizeof(norm_buf), &orig_len);
-	if (!np || np[0] != '/')
-		return NULL;
 
 	/* Handle both exact "/dev/__properties__" (len 19) and "/dev/__properties__/..." */
 	if (orig_len == DF_PROP_ORIG_LEN - 1 &&
 	    memcmp(np, DF_PROP_ORIG_PREFIX, DF_PROP_ORIG_LEN - 1) == 0) {
 		down_read(&g_df_sem);
-		if (g_prop_dir_len > 0 && (size_t)g_prop_dir_len + 1 < sizeof(alt)) {
-			memcpy(alt, g_prop_dir, g_prop_dir_len + 1);
-			fn = getname_kernel(alt);
-			if (IS_ERR(fn))
-				fn = NULL;
+		if (g_prop_dir_len > 0 && (size_t)g_prop_dir_len + 1 < PATH_MAX) {
+			alt = kmalloc((size_t)g_prop_dir_len + 1, GFP_KERNEL);
+			if (alt)
+				memcpy(alt, g_prop_dir, g_prop_dir_len + 1);
 		}
 		up_read(&g_df_sem);
 
+		if (alt) {
+			fn = getname_kernel(alt);
+			kfree(alt);
+			if (IS_ERR(fn))
+				fn = NULL;
+		}
 		if (fn)
 			atomic64_inc(&g_hit_prop_redir);
 		return fn;
@@ -1814,25 +2012,28 @@ struct filename *df_maybe_redirect_prop_at(int dfd, const char *orig_name)
 
 		down_read(&g_df_sem);
 		if (g_prop_dir_len > 0 &&
-		    (size_t)g_prop_dir_len + 1 + rest_len + 1 < sizeof(alt)) {
-			memcpy(alt, g_prop_dir, g_prop_dir_len);
-			alt[g_prop_dir_len] = '/';
-			memcpy(alt + g_prop_dir_len + 1, rest, rest_len + 1);
-			fn = getname_kernel(alt);
-			if (IS_ERR(fn))
-				fn = NULL;
+		    (size_t)g_prop_dir_len + 1 + rest_len + 1 < PATH_MAX) {
+			alt = kmalloc((size_t)g_prop_dir_len + 1 + rest_len + 1, GFP_KERNEL);
+			if (alt) {
+				memcpy(alt, g_prop_dir, g_prop_dir_len);
+				alt[g_prop_dir_len] = '/';
+				memcpy(alt + g_prop_dir_len + 1, rest, rest_len + 1);
+			}
 		}
 		up_read(&g_df_sem);
 
+		if (alt) {
+			fn = getname_kernel(alt);
+			kfree(alt);
+			if (IS_ERR(fn))
+				fn = NULL;
+		}
 		if (fn)
 			atomic64_inc(&g_hit_prop_redir);
 		return fn;
 	}
 
-	if (!is_target)
-		return NULL;
-
-	if (!READ_ONCE(g_file_redir_count))
+	if (!is_target || !READ_ONCE(g_file_redir_count))
 		return NULL;
 
 	down_read(&g_df_sem);
@@ -1843,11 +2044,10 @@ struct filename *df_maybe_redirect_prop_at(int dfd, const char *orig_name)
 
 			if (orig_len == slen &&
 			    memcmp(np, g_file_redirs[i].src, slen) == 0) {
-				if ((size_t)dlen + 1 < sizeof(alt)) {
-					memcpy(alt, g_file_redirs[i].dst, dlen + 1);
-					fn = getname_kernel(alt);
-					if (IS_ERR(fn))
-						fn = NULL;
+				if ((size_t)dlen + 1 < PATH_MAX) {
+					alt = kmalloc((size_t)dlen + 1, GFP_KERNEL);
+					if (alt)
+						memcpy(alt, g_file_redirs[i].dst, dlen + 1);
 				}
 				break;
 			}
@@ -1855,12 +2055,12 @@ struct filename *df_maybe_redirect_prop_at(int dfd, const char *orig_name)
 			    memcmp(np, g_file_redirs[i].src, slen) == 0) {
 				rest = np + slen;
 				rest_len = orig_len - slen;
-				if ((size_t)dlen + rest_len + 1 < sizeof(alt)) {
-					memcpy(alt, g_file_redirs[i].dst, dlen);
-					memcpy(alt + dlen, rest, rest_len + 1);
-					fn = getname_kernel(alt);
-					if (IS_ERR(fn))
-						fn = NULL;
+				if ((size_t)dlen + rest_len + 1 < PATH_MAX) {
+					alt = kmalloc((size_t)dlen + rest_len + 1, GFP_KERNEL);
+					if (alt) {
+						memcpy(alt, g_file_redirs[i].dst, dlen);
+						memcpy(alt + dlen, rest, rest_len + 1);
+					}
 				}
 				break;
 			}
@@ -1868,8 +2068,51 @@ struct filename *df_maybe_redirect_prop_at(int dfd, const char *orig_name)
 	}
 	up_read(&g_df_sem);
 
+	if (alt) {
+		fn = getname_kernel(alt);
+		kfree(alt);
+		if (IS_ERR(fn))
+			fn = NULL;
+	}
 	if (fn)
 		atomic64_inc(&g_hit_prop_redir);
+	return fn;
+}
+
+struct filename *df_maybe_redirect_prop_at(int dfd, const char *orig_name)
+{
+	char *lex_alloc = NULL, *vfs_alloc = NULL;
+	const char *np, *vp;
+	size_t orig_len = 0, vlen = 0;
+	struct filename *fn = NULL;
+	bool is_target, is_prop_redir;
+
+	if (!orig_name || !orig_name[0])
+		return NULL;
+
+	is_target = df_is_target_uid_current();
+	is_prop_redir = is_target || df_is_prop_redir_current();
+	if (!is_prop_redir)
+		return NULL;
+	if (!READ_ONCE(g_prop_dir_len) && (!is_target || !READ_ONCE(g_file_redir_count)))
+		return NULL;
+
+	np = df_resolve_at_path(dfd, orig_name, &lex_alloc, &orig_len);
+	if (np && np[0] == '/') {
+		fn = df_maybe_redirect_prop_resolved(np, orig_len, is_target);
+		if (fn) {
+			kfree(lex_alloc);
+			return fn;
+		}
+	}
+
+	vp = df_resolve_vfs_path(dfd, orig_name, &vfs_alloc, &vlen);
+	if (vp && vp[0] == '/' &&
+	    (!np || vlen != orig_len || memcmp(vp, np, vlen) != 0)) {
+		fn = df_maybe_redirect_prop_resolved(vp, vlen, is_target);
+	}
+	kfree(vfs_alloc);
+	kfree(lex_alloc);
 	return fn;
 }
 
@@ -2166,7 +2409,7 @@ static void df_reset_all_locked(void)
 	}
 
 	g_sysfs_count = 0;
-	g_path_rule_count = 0;
+	WRITE_ONCE(g_path_rule_count, 0);
 	WRITE_ONCE(g_file_redir_count, 0);
 	g_prop_dir[0] = '\0';
 	WRITE_ONCE(g_prop_dir_len, 0);
@@ -2447,7 +2690,7 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 
 	case DF_CMD_CLEAR_PATH_RULES:
 		down_write(&g_df_sem);
-		g_path_rule_count = 0;
+		WRITE_ONCE(g_path_rule_count, 0);
 		up_write(&g_df_sem);
 		return 0;
 
@@ -2478,7 +2721,7 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 		}
 		memcpy(g_path_rules[g_path_rule_count], req.prefix, plen + 1);
 		g_path_rule_lens[g_path_rule_count] = (u16)plen;
-		g_path_rule_count++;
+		WRITE_ONCE(g_path_rule_count, g_path_rule_count + 1);
 		up_write(&g_df_sem);
 		return 0;
 	}

@@ -489,14 +489,16 @@ def patch_sched_core(root: Path) -> list[str]:
     p = root / rel
     text = read_unix(p)
     text = ensure_include(text, rel, "#include <linux/syscalls.h>", "#include <linux/df_kernel.h>")
+    # Patch sched_getaffinity() directly so both native SYSCALL_DEFINE3(sched_getaffinity)
+    # and CONFIG_COMPAT COMPAT_SYSCALL_DEFINE3(sched_getaffinity) (kernel/compat.c) are masked.
     text = replace_in_function(
         text,
         rel,
         "sched_getaffinity_mask_cores",
+        "long sched_getaffinity(pid_t pid, struct cpumask *mask)",
         "SYSCALL_DEFINE3(sched_getaffinity,",
-        "static void do_sched_yield(void)",
-        "\tret = sched_getaffinity(pid, mask);\n\tif (ret == 0) {\n\t\tunsigned int retlen = min(len, cpumask_size());",
-        "\tret = sched_getaffinity(pid, mask);\n\tif (ret == 0) {\n\t\tunsigned int retlen = min(len, cpumask_size());\n\n\t\tdf_mask_cpumask_for_current(mask);",
+        "out_unlock:\n\trcu_read_unlock();\n\n\treturn retval;",
+        "out_unlock:\n\trcu_read_unlock();\n\n\tif (retval == 0)\n\t\tdf_mask_cpumask_for_current(mask);\n\n\treturn retval;",
         "df_mask_cpumask_for_current(mask)",
     )
     write_unix(p, text)
@@ -1181,6 +1183,36 @@ def patch_fs_readdir(root: Path) -> list[str]:
         "\tbuf.df_sb = file_inode(f.file)->i_sb;\n\terror = iterate_dir(f.file, &buf.ctx);",
         "buf.df_sb = file_inode(f.file)->i_sb;",
     )
+    text = replace_in_function(
+        text,
+        rel,
+        "compat_getdents_cb_df_sb",
+        "struct compat_getdents_callback {",
+        "static bool compat_filldir(",
+        "\tstruct compat_linux_dirent __user *current_dir;",
+        "\tstruct compat_linux_dirent __user *current_dir;\n\tstruct super_block *df_sb;",
+        "struct super_block *df_sb;",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "compat_filldir_ino_align",
+        "static bool compat_filldir(struct dir_context *ctx, const char *name, int namlen,",
+        "COMPAT_SYSCALL_DEFINE3(getdents,",
+        "\tdirent = buf->current_dir;\n\tprev = (void __user *) dirent - prev_reclen;",
+        "\td_ino = (compat_ulong_t)df_map_dirent_ino(buf->df_sb, ino, d_type);\n\tdirent = buf->current_dir;\n\tprev = (void __user *) dirent - prev_reclen;",
+        "df_map_dirent_ino(buf->df_sb",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "compat_sys_getdents_set_df_sb",
+        "COMPAT_SYSCALL_DEFINE3(getdents, unsigned int, fd,",
+        "\tfdput_pos(f);",
+        "\terror = iterate_dir(f.file, &buf.ctx);",
+        "\tbuf.df_sb = file_inode(f.file)->i_sb;\n\terror = iterate_dir(f.file, &buf.ctx);",
+        "buf.df_sb = file_inode(f.file)->i_sb;",
+    )
     write_unix(p, text)
     return [
         "include",
@@ -1190,6 +1222,9 @@ def patch_fs_readdir(root: Path) -> list[str]:
         "getdents_cb64_df_sb",
         "filldir64_ino_align",
         "sys_getdents64_set_df_sb",
+        "compat_getdents_cb_df_sb",
+        "compat_filldir_ino_align",
+        "compat_sys_getdents_set_df_sb",
     ]
 
 

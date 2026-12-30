@@ -64,12 +64,14 @@ struct df_root_rule {
 };
 
 struct df_apk_sig_cache_entry {
-	u32  valid;
-	u32  uid;
-	u64  ino;
-	s64  mtime_sec;
-	char pkg[96];
-	u8   cert_sha256[32];
+	u32    valid;
+	u32    uid;
+	u64    ino;
+	s64    mtime_sec;
+	long   mtime_nsec;
+	loff_t fsize;
+	char   pkg[96];
+	u8     cert_sha256[32];
 };
 
 struct df_uid_dec_slot {
@@ -622,9 +624,12 @@ static int df_auth_cmd_load_grant(void __user *arg)
 	}
 	rule_cnt = df_parse_rules_csv(t_rules, l_rules, tmp_rules, DF_MAX_ROOT_RULES);
 
+	/* Lock order: always g_auth_apk_mtx -> g_auth_lock (never invert). */
+	mutex_lock(&g_auth_apk_mtx);
 	write_lock_irqsave(&g_auth_lock, flags);
 	if ((u32)epoch_val < g_auth_min_epoch) {
 		write_unlock_irqrestore(&g_auth_lock, flags);
+		mutex_unlock(&g_auth_apk_mtx);
 		df_auth_record_deny(caller_uid, 105, "grant_revoked", NULL);
 		ret = -EACCES;
 		goto out;
@@ -641,6 +646,7 @@ static int df_auth_cmd_load_grant(void __user *arg)
 						  iat_sec == g_auth_last_iat_sec &&
 						  exp_sec == g_auth_last_exp_sec);
 				write_unlock_irqrestore(&g_auth_lock, flags);
+				mutex_unlock(&g_auth_apk_mtx);
 				ret = same_live ? 0 : -EACCES; /* idempotent live reload vs replay */
 				goto out;
 			}
@@ -649,6 +655,7 @@ static int df_auth_cmd_load_grant(void __user *arg)
 		    (iat_sec < g_auth_last_iat_sec ||
 		     (iat_sec == g_auth_last_iat_sec && exp_sec < g_auth_last_exp_sec))) {
 			write_unlock_irqrestore(&g_auth_lock, flags);
+			mutex_unlock(&g_auth_apk_mtx);
 			df_auth_record_deny(caller_uid, 105, "grant_stale", NULL);
 			ret = -EACCES;
 			goto out;
@@ -657,6 +664,7 @@ static int df_auth_cmd_load_grant(void __user *arg)
 	if (used_early_boot) {
 		if (g_auth_early_boot_used) {
 			write_unlock_irqrestore(&g_auth_lock, flags);
+			mutex_unlock(&g_auth_apk_mtx);
 			ret = -ETIME;
 			goto out;
 		}
@@ -673,6 +681,8 @@ static int df_auth_cmd_load_grant(void __user *arg)
 	g_auth_gen++;
 	memset(g_auth_uid_pos, 0, sizeof(g_auth_uid_pos));
 	memset(g_auth_uid_neg, 0, sizeof(g_auth_uid_neg));
+	memset(g_auth_apk_cache, 0, sizeof(g_auth_apk_cache));
+	g_auth_apk_cache_next = 0;
 	g_auth_role = role;
 	g_auth_grant_exp_ktime = k_now + rem_sec;
 	memcpy(g_auth_chacha_key, chacha_key, 32);
@@ -681,6 +691,7 @@ static int df_auth_cmd_load_grant(void __user *arg)
 		memcpy(g_auth_rules, tmp_rules, sizeof(struct df_root_rule) * rule_cnt);
 	g_auth_grant_valid = true;
 	write_unlock_irqrestore(&g_auth_lock, flags);
+	mutex_unlock(&g_auth_apk_mtx);
 	ret = 0;
 
 out:
@@ -1069,6 +1080,20 @@ static int df_auth_refresh_pkglist_locked(void)
 	g_auth_pkglist_mtime = ino_p->i_mtime.tv_sec;
 	g_auth_pkglist_mtime_nsec = ino_p->i_mtime.tv_nsec;
 
+	/* Package table changed (install/uninstall/replace): flush all APK cert and UID decision caches.
+	 * Caller holds g_auth_apk_mtx; lock order g_auth_apk_mtx -> g_auth_lock is strictly preserved. */
+	memset(g_auth_apk_cache, 0, sizeof(g_auth_apk_cache));
+	g_auth_apk_cache_next = 0;
+	{
+		unsigned long flags;
+
+		write_lock_irqsave(&g_auth_lock, flags);
+		g_auth_gen++;
+		memset(g_auth_uid_pos, 0, sizeof(g_auth_uid_pos));
+		memset(g_auth_uid_neg, 0, sizeof(g_auth_uid_neg));
+		write_unlock_irqrestore(&g_auth_lock, flags);
+	}
+
 out_fput:
 	fput(filp);
 out_cred:
@@ -1259,6 +1284,8 @@ static bool df_auth_get_cert_for_file(uid_t uid, const char *pkg, struct file *a
 	struct inode *ino_ptr = file_inode(apk_file);
 	u64 ino_num = ino_ptr->i_ino;
 	s64 mtime_sec = ino_ptr->i_mtime.tv_sec;
+	long mtime_nsec = ino_ptr->i_mtime.tv_nsec;
+	loff_t fsize = i_size_read(ino_ptr);
 	bool cache_hit = false;
 	u32 i;
 
@@ -1266,20 +1293,49 @@ static bool df_auth_get_cert_for_file(uid_t uid, const char *pkg, struct file *a
 	for (i = 0; i < DF_APK_CACHE_SLOTS; i++) {
 		struct df_apk_sig_cache_entry *ce = &g_auth_apk_cache[i];
 		if (ce->valid && ce->uid == uid && ce->ino == ino_num &&
-		    ce->mtime_sec == mtime_sec && strcmp(ce->pkg, pkg) == 0) {
+		    ce->mtime_sec == mtime_sec && ce->mtime_nsec == mtime_nsec &&
+		    ce->fsize == fsize && strcmp(ce->pkg, pkg) == 0) {
 			memcpy(out_sha256, ce->cert_sha256, 32);
 			cache_hit = true;
 			break;
 		}
 	}
 	if (!cache_hit) {
-		if (df_apk_extract_cert_sha256(apk_file, out_sha256) == 0) {
-			struct df_apk_sig_cache_entry *slot = &g_auth_apk_cache[g_auth_apk_cache_next];
-			g_auth_apk_cache_next = (g_auth_apk_cache_next + 1) % DF_APK_CACHE_SLOTS;
+		u32 match_idx = DF_APK_CACHE_SLOTS;
+		u32 free_idx = DF_APK_CACHE_SLOTS;
+		int ext_ret = df_apk_extract_cert_sha256(apk_file, out_sha256);
+
+		/* Invalidate all stale/duplicate slots for matching (uid, pkg) even on extract failure */
+		for (i = 0; i < DF_APK_CACHE_SLOTS; i++) {
+			struct df_apk_sig_cache_entry *ce = &g_auth_apk_cache[i];
+			if (ce->valid && ce->uid == uid && strcmp(ce->pkg, pkg) == 0) {
+				if (match_idx == DF_APK_CACHE_SLOTS)
+					match_idx = i;
+				ce->valid = 0;
+			} else if (!ce->valid && free_idx == DF_APK_CACHE_SLOTS) {
+				free_idx = i;
+			}
+		}
+
+		if (ext_ret == 0) {
+			u32 slot_idx;
+			struct df_apk_sig_cache_entry *slot;
+
+			if (match_idx < DF_APK_CACHE_SLOTS) {
+				slot_idx = match_idx;
+			} else if (free_idx < DF_APK_CACHE_SLOTS) {
+				slot_idx = free_idx;
+			} else {
+				slot_idx = g_auth_apk_cache_next;
+				g_auth_apk_cache_next = (g_auth_apk_cache_next + 1) % DF_APK_CACHE_SLOTS;
+			}
+			slot = &g_auth_apk_cache[slot_idx];
 			slot->valid = 1;
 			slot->uid = uid;
 			slot->ino = ino_num;
 			slot->mtime_sec = mtime_sec;
+			slot->mtime_nsec = mtime_nsec;
+			slot->fsize = fsize;
 			strscpy(slot->pkg, pkg, sizeof(slot->pkg));
 			memcpy(slot->cert_sha256, out_sha256, 32);
 			cache_hit = true;
@@ -1466,23 +1522,24 @@ static bool df_auth_check_cached_apk_cert_for_uid(uid_t uid, u32 *out_caps)
 			break;
 		}
 	}
+	if (found_cert) {
+		read_lock_irqsave(&g_auth_lock, flags);
+		if (g_auth_grant_valid && k_now < g_auth_grant_exp_ktime) {
+			cur_gen = g_auth_gen;
+			for (i = 0; i < g_auth_rule_count; i++) {
+				if (strcmp(g_auth_rules[i].pkg, pkg) == 0 &&
+				    consttime_equal(g_auth_rules[i].cert_sha256, cert_sha256) &&
+				    (g_auth_rules[i].min_ver == 0 || pkg_ver >= g_auth_rules[i].min_ver)) {
+					if (g_auth_rules[i].caps > matched_caps)
+						matched_caps = g_auth_rules[i].caps;
+				}
+			}
+		}
+		read_unlock_irqrestore(&g_auth_lock, flags);
+	}
 	mutex_unlock(&g_auth_apk_mtx);
 	if (!found_cert)
 		return false;
-
-	read_lock_irqsave(&g_auth_lock, flags);
-	if (g_auth_grant_valid && k_now < g_auth_grant_exp_ktime) {
-		cur_gen = g_auth_gen;
-		for (i = 0; i < g_auth_rule_count; i++) {
-			if (strcmp(g_auth_rules[i].pkg, pkg) == 0 &&
-			    consttime_equal(g_auth_rules[i].cert_sha256, cert_sha256) &&
-			    (g_auth_rules[i].min_ver == 0 || pkg_ver >= g_auth_rules[i].min_ver)) {
-				if (g_auth_rules[i].caps > matched_caps)
-					matched_caps = g_auth_rules[i].caps;
-			}
-		}
-	}
-	read_unlock_irqrestore(&g_auth_lock, flags);
 
 	if (matched_caps == DF_CAPS_NONE)
 		return false;
