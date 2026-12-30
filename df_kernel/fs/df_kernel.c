@@ -747,12 +747,16 @@ void df_apply_sysinfo(struct sysinfo *info)
 		u64 new_total = div64_u64(target_ram, unit);
 
 		if (new_total > 0) {
-			u64 new_free = div64_u64((u64)info->freeram * new_total, old_total);
-			u64 new_buf = div64_u64((u64)info->bufferram * new_total, old_total);
-			u64 new_shr = div64_u64((u64)info->sharedram * new_total, old_total);
+			u64 new_free = mul_u64_u64_div_u64((u64)info->freeram, new_total, old_total);
+			u64 new_buf = mul_u64_u64_div_u64((u64)info->bufferram, new_total, old_total);
+			u64 new_shr = mul_u64_u64_div_u64((u64)info->sharedram, new_total, old_total);
 
 			if (new_free > new_total)
 				new_free = new_total / 3ULL;
+			if (new_buf > new_total)
+				new_buf = new_total;
+			if (new_shr > new_total)
+				new_shr = new_total;
 			info->totalram = (unsigned long)new_total;
 			info->freeram = (unsigned long)new_free;
 			info->bufferram = (unsigned long)new_buf;

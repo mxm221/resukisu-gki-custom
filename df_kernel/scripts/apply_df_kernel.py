@@ -2525,8 +2525,43 @@ def patch_net_rtnetlink(root: Path) -> list[str]:
         ),
         "df_should_hide_netdev_current(dev->name)",
     )
+    text = replace_in_function(
+        text,
+        rel,
+        "rtnl_stats_get_net_hide",
+        "static int rtnl_stats_get(struct sk_buff *skb, struct nlmsghdr *nlh,",
+        "static int rtnl_stats_dump(",
+        "\tif (!dev)\n\t\treturn -ENODEV;",
+        (
+            "\tif (!dev || df_should_hide_netdev_current(dev->name))\n"
+            "\t\treturn -ENODEV;"
+        ),
+        "df_should_hide_netdev_current(dev->name)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "rtnl_stats_dump_net_hide",
+        "static int rtnl_stats_dump(struct sk_buff *skb, struct netlink_callback *cb)",
+        "void rtnl_offload_xstats_notify(",
+        "\t\t\tif (idx < s_idx)\n\t\t\t\tgoto cont;\n\t\t\terr = rtnl_fill_statsinfo(",
+        (
+            "\t\t\tif (idx < s_idx)\n"
+            "\t\t\t\tgoto cont;\n"
+            "\t\t\tif (df_should_hide_netdev_current(dev->name))\n"
+            "\t\t\t\tgoto cont;\n"
+            "\t\t\terr = rtnl_fill_statsinfo("
+        ),
+        "df_should_hide_netdev_current(dev->name)",
+    )
     write_unix(p, text)
-    return ["include", "rtnl_dump_ifinfo_net_hide", "rtnl_getlink_net_hide"]
+    return [
+        "include",
+        "rtnl_dump_ifinfo_net_hide",
+        "rtnl_getlink_net_hide",
+        "rtnl_stats_get_net_hide",
+        "rtnl_stats_dump_net_hide",
+    ]
 
 
 def patch_net_procfs(root: Path) -> list[str]:
@@ -2786,12 +2821,54 @@ def patch_net_devinet(root: Path) -> list[str]:
         ),
         "goto cont;\n\t\t\tif (idx < s_idx)",
     )
+    text = replace_in_function(
+        text,
+        rel,
+        "inet_netconf_get_devconf_net_hide",
+        "static int inet_netconf_get_devconf(struct sk_buff *in_skb,",
+        "static int inet_netconf_dump_devconf(",
+        (
+            "\t\tdev = __dev_get_by_index(net, ifindex);\n"
+            "\t\tif (!dev)\n"
+            "\t\t\tgoto errout;\n"
+            "\t\tin_dev = __in_dev_get_rtnl(dev);"
+        ),
+        (
+            "\t\tdev = __dev_get_by_index(net, ifindex);\n"
+            "\t\tif (!dev)\n"
+            "\t\t\tgoto errout;\n"
+            "\t\tif (df_should_hide_netdev_current(dev->name)) {\n"
+            "\t\t\terr = -ENODEV;\n"
+            "\t\t\tgoto errout;\n"
+            "\t\t}\n"
+            "\t\tin_dev = __in_dev_get_rtnl(dev);"
+        ),
+        "df_should_hide_netdev_current(dev->name)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "inet_netconf_dump_devconf_net_hide",
+        "static int inet_netconf_dump_devconf(struct sk_buff *skb,",
+        "static void devinet_copy_dflt_conf(",
+        "\t\t\tif (idx < s_idx)\n\t\t\t\tgoto cont;\n\t\t\tin_dev = __in_dev_get_rcu(dev);",
+        (
+            "\t\t\tif (idx < s_idx)\n"
+            "\t\t\t\tgoto cont;\n"
+            "\t\t\tif (df_should_hide_netdev_current(dev->name))\n"
+            "\t\t\t\tgoto cont;\n"
+            "\t\t\tin_dev = __in_dev_get_rcu(dev);"
+        ),
+        "df_should_hide_netdev_current(dev->name)",
+    )
     write_unix(p, text)
     return [
         "include",
         "devinet_ioctl_net_hide",
         "inet_dump_ifaddr_single_hide",
         "inet_dump_ifaddr_loop_hide",
+        "inet_netconf_get_devconf_net_hide",
+        "inet_netconf_dump_devconf_net_hide",
     ]
 
 
@@ -2994,8 +3071,109 @@ def patch_net_addrconf(root: Path) -> list[str]:
         ),
         "goto cont;\n\t\t\tif (idx < s_idx)",
     )
+    text = replace_in_function(
+        text,
+        rel,
+        "inet6_netconf_get_devconf_net_hide",
+        "static int inet6_netconf_get_devconf(struct sk_buff *in_skb,",
+        "static u32 inet6_base_seq(",
+        (
+            "\t\tdev = dev_get_by_index(net, ifindex);\n"
+            "\t\tif (!dev)\n"
+            "\t\t\treturn -EINVAL;\n"
+            "\t\tin6_dev = in6_dev_get(dev);"
+        ),
+        (
+            "\t\tdev = dev_get_by_index(net, ifindex);\n"
+            "\t\tif (!dev)\n"
+            "\t\t\treturn -EINVAL;\n"
+            "\t\tif (df_should_hide_netdev_current(dev->name)) {\n"
+            "\t\t\terr = -ENODEV;\n"
+            "\t\t\tgoto errout;\n"
+            "\t\t}\n"
+            "\t\tin6_dev = in6_dev_get(dev);"
+        ),
+        "df_should_hide_netdev_current(dev->name)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "inet6_netconf_dump_devconf_net_hide",
+        "static int inet6_netconf_dump_devconf(struct sk_buff *skb,",
+        "static void dev_forward_change(",
+        "\t\t\tif (idx < s_idx)\n\t\t\t\tgoto cont;\n\t\t\tidev = __in6_dev_get(dev);",
+        (
+            "\t\t\tif (idx < s_idx)\n"
+            "\t\t\t\tgoto cont;\n"
+            "\t\t\tif (df_should_hide_netdev_current(dev->name))\n"
+            "\t\t\t\tgoto cont;\n"
+            "\t\t\tidev = __in6_dev_get(dev);"
+        ),
+        "df_should_hide_netdev_current(dev->name)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "inet6_rtm_getaddr_net_hide",
+        "static int inet6_rtm_getaddr(struct sk_buff *in_skb, struct nlmsghdr *nlh,",
+        "static void inet6_ifa_notify(",
+        (
+            "\tif (ifm->ifa_index)\n"
+            "\t\tdev = dev_get_by_index(tgt_net, ifm->ifa_index);\n\n"
+            "\tifa = ipv6_get_ifaddr(tgt_net, addr, dev, 1);\n"
+            "\tif (!ifa) {\n"
+            "\t\terr = -EADDRNOTAVAIL;\n"
+            "\t\tgoto errout;\n"
+            "\t}"
+        ),
+        (
+            "\tif (ifm->ifa_index) {\n"
+            "\t\tdev = dev_get_by_index(tgt_net, ifm->ifa_index);\n"
+            "\t\tif (dev && df_should_hide_netdev_current(dev->name)) {\n"
+            "\t\t\terr = -ENODEV;\n"
+            "\t\t\tgoto errout;\n"
+            "\t\t}\n"
+            "\t}\n\n"
+            "\tifa = ipv6_get_ifaddr(tgt_net, addr, dev, 1);\n"
+            "\tif (!ifa) {\n"
+            "\t\terr = -EADDRNOTAVAIL;\n"
+            "\t\tgoto errout;\n"
+            "\t}\n"
+            "\tif (ifa->idev && ifa->idev->dev &&\n"
+            "\t    df_should_hide_netdev_current(ifa->idev->dev->name)) {\n"
+            "\t\terr = -EADDRNOTAVAIL;\n"
+            "\t\tgoto errout_ifa;\n"
+            "\t}"
+        ),
+        "df_should_hide_netdev_current(ifa->idev->dev->name)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "inet6_dump_ifinfo_net_hide",
+        "static int inet6_dump_ifinfo(struct sk_buff *skb, struct netlink_callback *cb)",
+        "void inet6_ifinfo_notify(",
+        "\t\t\tif (idx < s_idx)\n\t\t\t\tgoto cont;\n\t\t\tidev = __in6_dev_get(dev);",
+        (
+            "\t\t\tif (idx < s_idx)\n"
+            "\t\t\t\tgoto cont;\n"
+            "\t\t\tif (df_should_hide_netdev_current(dev->name))\n"
+            "\t\t\t\tgoto cont;\n"
+            "\t\t\tidev = __in6_dev_get(dev);"
+        ),
+        "df_should_hide_netdev_current(dev->name)",
+    )
     write_unix(p, text)
-    return ["include", "if6_seq_show_net_hide", "inet6_dump_addr_single_hide", "inet6_dump_addr_loop_hide"]
+    return [
+        "include",
+        "if6_seq_show_net_hide",
+        "inet6_dump_addr_single_hide",
+        "inet6_dump_addr_loop_hide",
+        "inet6_netconf_get_devconf_net_hide",
+        "inet6_netconf_dump_devconf_net_hide",
+        "inet6_rtm_getaddr_net_hide",
+        "inet6_dump_ifinfo_net_hide",
+    ]
 
 
 def patch_net_dev_ioctl(root: Path) -> list[str]:
