@@ -17,10 +17,10 @@ typedef uint8_t  __u8;
 #endif
 #endif
 
-/* Private root-only control channel via sys_reboot */
+/* Private control channel via sys_prctl (and legacy sys_reboot) */
 #define DF_CTRL_MAGIC1           0xDF158001U
 #define DF_CTRL_MAGIC2           0x20261225U
-#define DF_KERNEL_API_VERSION    0x00010009U
+#define DF_KERNEL_API_VERSION    0x0001000AU /* v5.9 */
 
 /* Commands */
 #define DF_CMD_PING              0x01U
@@ -249,14 +249,17 @@ struct path;
 struct kstat;
 struct vm_area_struct;
 struct cpumask;
+struct super_block;
+struct inode;
 
 extern struct static_key_false df_enabled_key;
 
 bool df_is_target_uid_current(void);
 int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *arg);
 
-/* uname / /proc/version */
+/* uname / /proc/version / utsname sysctl */
 void df_apply_uname(struct new_utsname *tmp);
+void df_apply_uts_sysctl(const char *procname, char *buf, size_t buf_sz);
 bool df_proc_version_show(struct seq_file *m);
 
 /* time / uptime / btime / boottime / /proc/stat */
@@ -285,22 +288,28 @@ void df_scale_meminfo_values(struct sysinfo *i, long *available, long *cached);
 bool df_proc_cmdline_show(struct seq_file *m);
 bool df_proc_bootconfig_show(struct seq_file *m);
 
-/* anti-homogenization synchronized stat / maps inode & timestamps + VMA stealth */
+/* anti-homogenization synchronized stat / maps / fdinfo / getdents inode & timestamps + VMA stealth */
 void df_apply_stat(const struct path *path, struct kstat *stat);
 unsigned long df_map_vma_ino(struct file *file, unsigned long orig_ino);
+unsigned long df_map_inode_ino(struct inode *inode, unsigned long orig_ino);
+u64  df_map_dirent_ino(struct super_block *sb, u64 orig_ino, unsigned int d_type);
 bool df_should_hide_vma(struct vm_area_struct *vma);
 
 /* Ring-0 VPN / tunnel netdev hiding */
 bool df_is_hidden_netdev_name(const char *name);
 bool df_should_hide_netdev_current(const char *name);
 
-/* /sys (kernfs) KV & filtering */
+/* /sys (kernfs) KV, bin_attribute & filtering */
 bool df_kernfs_seq_show(struct seq_file *sf, struct kernfs_node *kn);
+bool df_kernfs_bin_read(struct kernfs_node *kn, char *buf, size_t count,
+			loff_t pos, ssize_t *out_len);
 bool df_kernfs_should_filter_child(struct kernfs_node *parent, struct kernfs_node *child);
 
 /* path filtering & /dev/__properties__ per-UID redirection */
 bool df_should_filter_path_name(const char *path_str);
+bool df_should_filter_path_at(int dfd, const char *path_str);
 struct filename *df_maybe_redirect_prop_name(const char *orig_name);
+struct filename *df_maybe_redirect_prop_at(int dfd, const char *orig_name);
 bool df_rewrite_prop_path_buf(const char *in_path, char *out_buf, size_t out_sz);
 bool df_seq_file_path_prop(struct seq_file *m, struct file *file);
 

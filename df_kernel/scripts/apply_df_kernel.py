@@ -204,6 +204,32 @@ def patch_kernel_sys(root: Path) -> list[str]:
     return ["include", "setuid_vma_remap", "setresuid_vma_remap", "prctl_df_v5_gate", "prctl_set_name_settings", "newuname_align", "do_sysinfo_align"]
 
 
+def patch_utsname_sysctl(root: Path) -> list[str]:
+    rel = "kernel/utsname_sysctl.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/rwsem.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "proc_do_uts_string_align",
+        "static int proc_do_uts_string(struct ctl_table *table, int write,",
+        "static DEFINE_CTL_TABLE_POLL(hostname_poll);",
+        "\tdown_read(&uts_sem);\n\tmemcpy(tmp_data, get_uts(table), sizeof(tmp_data));\n\tup_read(&uts_sem);\n\tr = proc_dostring(&uts_table, write, buffer, lenp, ppos);",
+        (
+            "\tdown_read(&uts_sem);\n"
+            "\tmemcpy(tmp_data, get_uts(table), sizeof(tmp_data));\n"
+            "\tup_read(&uts_sem);\n"
+            "\tif (!write)\n"
+            "\t\tdf_apply_uts_sysctl(table->procname, tmp_data, sizeof(tmp_data));\n"
+            "\tr = proc_dostring(&uts_table, write, buffer, lenp, ppos);"
+        ),
+        "df_apply_uts_sysctl(",
+    )
+    write_unix(p, text)
+    return ["include", "proc_do_uts_string_align"]
+
+
 def patch_posix_timers(root: Path) -> list[str]:
     rel = "kernel/time/posix-timers.c"
     p = root / rel
@@ -1023,8 +1049,148 @@ def patch_kernfs_file(root: Path) -> list[str]:
         ),
         "df_kernfs_seq_show(sf, of->kn)",
     )
+    text = replace_in_function(
+        text,
+        rel,
+        "kernfs_file_read_iter_bin",
+        "static ssize_t kernfs_file_read_iter(struct kiocb *iocb, struct iov_iter *iter)",
+        "static ssize_t kernfs_fop_read_iter(",
+        (
+            "\tops = kernfs_ops(of->kn);\n"
+            "\tif (ops->read)\n"
+            "\t\tlen = ops->read(of, buf, len, iocb->ki_pos);\n"
+            "\telse\n"
+            "\t\tlen = -EINVAL;"
+        ),
+        (
+            "\tif (!df_kernfs_bin_read(of->kn, buf, len, iocb->ki_pos, &len)) {\n"
+            "\t\tops = kernfs_ops(of->kn);\n"
+            "\t\tif (ops->read)\n"
+            "\t\t\tlen = ops->read(of, buf, len, iocb->ki_pos);\n"
+            "\t\telse\n"
+            "\t\t\tlen = -EINVAL;\n"
+            "\t}"
+        ),
+        "df_kernfs_bin_read(",
+    )
     write_unix(p, text)
-    return ["include", "kernfs_seq_show_kv"]
+    return ["include", "kernfs_seq_show_kv", "kernfs_file_read_iter_bin"]
+
+
+def patch_proc_fd(root: Path) -> list[str]:
+    rel = "fs/proc/fd.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/proc_fs.h>", "#include <linux/df_kernel.h>")
+    hits = ["include"]
+    text = replace_in_function(
+        text,
+        rel,
+        "proc_fdinfo_ino_align",
+        "static int seq_show(struct seq_file *m, void *v)",
+        "static int proc_fdinfo_access_allowed(",
+        (
+            "\tseq_printf(m, \"pos:\\t%lli\\nflags:\\t0%o\\nmnt_id:\\t%i\\nino:\\t%lu\\n\",\n"
+            "\t\t   (long long)file->f_pos, f_flags,\n"
+            "\t\t   real_mount(file->f_path.mnt)->mnt_id,\n"
+            "\t\t   file_inode(file)->i_ino);"
+        ),
+        (
+            "\tseq_printf(m, \"pos:\\t%lli\\nflags:\\t0%o\\nmnt_id:\\t%i\\nino:\\t%lu\\n\",\n"
+            "\t\t   (long long)file->f_pos, f_flags,\n"
+            "\t\t   real_mount(file->f_path.mnt)->mnt_id,\n"
+            "\t\t   df_map_inode_ino(file_inode(file), file_inode(file)->i_ino));"
+        ),
+        "df_map_inode_ino(file_inode(file), file_inode(file)->i_ino)",
+    )
+    hits.append("proc_fdinfo_ino_align")
+    susfs_fd_old = "\t\t\t\t\tsusfs_get_non_sus_mnt_id_from_mnt(mnt),\n\t\t\t\t\td_backing_inode(path.dentry)->i_ino);"
+    susfs_fd_new = (
+        "\t\t\t\t\tsusfs_get_non_sus_mnt_id_from_mnt(mnt),\n"
+        "\t\t\t\t\tdf_map_inode_ino(d_backing_inode(path.dentry), d_backing_inode(path.dentry)->i_ino));"
+    )
+    if susfs_fd_old in text and "df_map_inode_ino(d_backing_inode(path.dentry)" not in text:
+        text = text.replace(susfs_fd_old, susfs_fd_new, 1)
+        hits.append("proc_fdinfo_susfs_ino_align")
+    write_unix(p, text)
+    return hits
+
+
+def patch_fs_readdir(root: Path) -> list[str]:
+    rel = "fs/readdir.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/uaccess.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "getdents_cb_df_sb",
+        "struct getdents_callback {",
+        "static bool filldir(",
+        "\tstruct linux_dirent __user * current_dir;",
+        "\tstruct linux_dirent __user * current_dir;\n\tstruct super_block *df_sb;",
+        "struct super_block *df_sb;",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "filldir_ino_align",
+        "static bool filldir(struct dir_context *ctx, const char *name, int namlen,",
+        "SYSCALL_DEFINE3(getdents,",
+        "\tdirent = buf->current_dir;\n\tprev = (void __user *) dirent - prev_reclen;",
+        "\td_ino = (unsigned long)df_map_dirent_ino(buf->df_sb, ino, d_type);\n\tdirent = buf->current_dir;\n\tprev = (void __user *) dirent - prev_reclen;",
+        "df_map_dirent_ino(buf->df_sb",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "sys_getdents_set_df_sb",
+        "\nSYSCALL_DEFINE3(getdents, unsigned int, fd,",
+        "struct getdents_callback64 {",
+        "\terror = iterate_dir(f.file, &buf.ctx);",
+        "\tbuf.df_sb = file_inode(f.file)->i_sb;\n\terror = iterate_dir(f.file, &buf.ctx);",
+        "buf.df_sb = file_inode(f.file)->i_sb;",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "getdents_cb64_df_sb",
+        "struct getdents_callback64 {",
+        "static bool filldir64(",
+        "\tstruct linux_dirent64 __user * current_dir;",
+        "\tstruct linux_dirent64 __user * current_dir;\n\tstruct super_block *df_sb;",
+        "struct super_block *df_sb;",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "filldir64_ino_align",
+        "static bool filldir64(struct dir_context *ctx, const char *name, int namlen,",
+        "\nSYSCALL_DEFINE3(getdents64,",
+        "\tdirent = buf->current_dir;\n\tprev = (void __user *)dirent - prev_reclen;",
+        "\tino = df_map_dirent_ino(buf->df_sb, ino, d_type);\n\tdirent = buf->current_dir;\n\tprev = (void __user *)dirent - prev_reclen;",
+        "df_map_dirent_ino(buf->df_sb",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "sys_getdents64_set_df_sb",
+        "\nSYSCALL_DEFINE3(getdents64, unsigned int, fd,",
+        "#ifdef CONFIG_COMPAT",
+        "\terror = iterate_dir(f.file, &buf.ctx);",
+        "\tbuf.df_sb = file_inode(f.file)->i_sb;\n\terror = iterate_dir(f.file, &buf.ctx);",
+        "buf.df_sb = file_inode(f.file)->i_sb;",
+    )
+    write_unix(p, text)
+    return [
+        "include",
+        "getdents_cb_df_sb",
+        "filldir_ino_align",
+        "sys_getdents_set_df_sb",
+        "getdents_cb64_df_sb",
+        "filldir64_ino_align",
+        "sys_getdents64_set_df_sb",
+    ]
 
 
 def patch_kernfs_dir(root: Path) -> list[str]:
@@ -1127,13 +1293,13 @@ def patch_fs_open(root: Path) -> list[str]:
     )
     susfs_repl = (
         "orig_flow:\n"
-        "\tif (!IS_ERR(fname) && df_should_filter_path_name(fname->name)) {\n"
+        "\tif (!IS_ERR(fname) && df_should_filter_path_at(dfd, fname->name)) {\n"
         "\t\tputname(fname);\n"
         "\t\tres = -ENOENT;\n"
         "\t\tgoto out;\n"
         "\t}\n"
         "\t{\n"
-        "\t\tstruct filename *df_alt = IS_ERR(fname) ? NULL : df_maybe_redirect_prop_name(fname->name);\n"
+        "\t\tstruct filename *df_alt = IS_ERR(fname) ? NULL : df_maybe_redirect_prop_at(dfd, fname->name);\n"
         "\t\tif (df_alt) {\n"
         "\t\t\tres = filename_lookup(dfd, df_alt, lookup_flags, &path, NULL);\n"
         "\t\t\tputname(df_alt);\n"
@@ -1149,13 +1315,13 @@ def patch_fs_open(root: Path) -> list[str]:
     vanilla_repl = (
         "\t{\n"
         "\t\tstruct filename *df_fn = getname_flags(filename, lookup_flags, NULL);\n"
-        "\t\tif (!IS_ERR(df_fn) && df_should_filter_path_name(df_fn->name)) {\n"
+        "\t\tif (!IS_ERR(df_fn) && df_should_filter_path_at(dfd, df_fn->name)) {\n"
         "\t\t\tputname(df_fn);\n"
         "\t\t\tres = -ENOENT;\n"
         "\t\t\tgoto out;\n"
         "\t\t}\n"
         "\t\tif (!IS_ERR(df_fn)) {\n"
-        "\t\t\tstruct filename *df_alt = df_maybe_redirect_prop_name(df_fn->name);\n"
+        "\t\t\tstruct filename *df_alt = df_maybe_redirect_prop_at(dfd, df_fn->name);\n"
         "\t\t\tif (df_alt) {\n"
         "\t\t\t\tres = filename_lookup(dfd, df_alt, lookup_flags, &path, NULL);\n"
         "\t\t\t\tputname(df_alt);\n"
@@ -1171,7 +1337,7 @@ def patch_fs_open(root: Path) -> list[str]:
         "\t}"
     )
 
-    if "df_should_filter_path_name(" not in facc_body:
+    if "df_should_filter_path_at(" not in facc_body:
         matched_any = False
         if susfs_anchor in facc_body:
             if facc_body.count(susfs_anchor) != 1:
@@ -1226,11 +1392,11 @@ def patch_fs_open(root: Path) -> list[str]:
             "\ttmp = getname(filename);\n"
             "\tif (IS_ERR(tmp))\n"
             "\t\treturn PTR_ERR(tmp);\n\n"
-            "\tif (df_should_filter_path_name(tmp->name)) {\n"
+            "\tif (df_should_filter_path_at(dfd, tmp->name)) {\n"
             "\t\tputname(tmp);\n"
             "\t\treturn -ENOENT;\n"
             "\t}\n"
-            "\tdf_alt = df_maybe_redirect_prop_name(tmp->name);\n\n"
+            "\tdf_alt = df_maybe_redirect_prop_at(dfd, tmp->name);\n\n"
             "\tfd = get_unused_fd_flags(how->flags);\n"
             "\tif (fd >= 0) {\n"
             "\t\tstruct file *f = do_filp_open(dfd, df_alt ? df_alt : tmp, &op);\n"
@@ -1248,7 +1414,7 @@ def patch_fs_open(root: Path) -> list[str]:
             "\t\tputname(df_alt);\n"
             "\tputname(tmp);"
         ),
-        "df_maybe_redirect_prop_name(tmp->name)",
+        "df_maybe_redirect_prop_at(dfd, tmp->name)",
     )
     hits.append("do_sys_openat2_filter_redir")
     write_unix(p, text)
@@ -1269,10 +1435,10 @@ def patch_fs_stat(root: Path) -> list[str]:
         "retry:\n\terror = filename_lookup(dfd, filename, lookup_flags, &path, NULL);",
         (
             "retry:\n"
-            "\tif (!IS_ERR_OR_NULL(filename) && df_should_filter_path_name(filename->name))\n"
+            "\tif (!IS_ERR_OR_NULL(filename) && df_should_filter_path_at(dfd, filename->name))\n"
             "\t\treturn -ENOENT;\n"
             "\t{\n"
-            "\t\tstruct filename *df_alt = IS_ERR_OR_NULL(filename) ? NULL : df_maybe_redirect_prop_name(filename->name);\n"
+            "\t\tstruct filename *df_alt = IS_ERR_OR_NULL(filename) ? NULL : df_maybe_redirect_prop_at(dfd, filename->name);\n"
             "\t\tif (df_alt) {\n"
             "\t\t\terror = filename_lookup(dfd, df_alt, lookup_flags, &path, NULL);\n"
             "\t\t\tputname(df_alt);\n"
@@ -1283,7 +1449,7 @@ def patch_fs_stat(root: Path) -> list[str]:
             "\t\t}\n"
             "\t}"
         ),
-        "df_should_filter_path_name(filename->name)",
+        "df_should_filter_path_at(dfd, filename->name)",
     )
     text = replace_in_function(
         text,
@@ -1444,8 +1610,27 @@ def patch_net_fib_trie(root: Path) -> list[str]:
         ),
         "df_should_hide_netdev_current(nhc->nhc_dev->name)",
     )
+    text = replace_in_function(
+        text,
+        rel,
+        "fn_trie_dump_leaf_net_hide",
+        "static int fn_trie_dump_leaf(struct key_vector *l, struct fib_table *tb,",
+        "int fib_table_dump(",
+        "\t\tif (tb->tb_id != fa->tb_id)\n\t\t\tgoto next;",
+        (
+            "\t\tif (tb->tb_id != fa->tb_id)\n"
+            "\t\t\tgoto next;\n\n"
+            "\t\tif (fi) {\n"
+            "\t\t\tstruct fib_nh_common *df_nhc = fib_info_nhc(fi, 0);\n\n"
+            "\t\t\tif (df_nhc && df_nhc->nhc_dev &&\n"
+            "\t\t\t    df_should_hide_netdev_current(df_nhc->nhc_dev->name))\n"
+            "\t\t\t\tgoto next;\n"
+            "\t\t}"
+        ),
+        "df_should_hide_netdev_current(df_nhc->nhc_dev->name)",
+    )
     write_unix(p, text)
-    return ["include", "fib_route_seq_show_net_hide"]
+    return ["include", "fib_route_seq_show_net_hide", "fn_trie_dump_leaf_net_hide"]
 
 
 def patch_net_arp(root: Path) -> list[str]:
@@ -1576,8 +1761,89 @@ def patch_net_dev_ioctl(root: Path) -> list[str]:
         ),
         "df_should_hide_netdev_current(dev->name)",
     )
+    text = replace_in_function(
+        text,
+        rel,
+        "dev_ifsioc_locked_net_hide",
+        "static int dev_ifsioc_locked(struct net *net, struct ifreq *ifr, unsigned int cmd)",
+        "static int dev_eth_ioctl(",
+        "\tif (!dev)\n\t\treturn -ENODEV;",
+        "\tif (!dev || df_should_hide_netdev_current(dev->name))\n\t\treturn -ENODEV;",
+        "df_should_hide_netdev_current(dev->name)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "dev_ifsioc_net_hide",
+        "static int dev_ifsioc(struct net *net, struct ifreq *ifr, void __user *data,",
+        "void dev_load(",
+        "\tif (!dev)\n\t\treturn -ENODEV;",
+        "\tif (!dev || df_should_hide_netdev_current(dev->name))\n\t\treturn -ENODEV;",
+        "df_should_hide_netdev_current(dev->name)",
+    )
     write_unix(p, text)
-    return ["include", "dev_ifname_net_hide", "dev_ifconf_net_hide"]
+    return [
+        "include",
+        "dev_ifname_net_hide",
+        "dev_ifconf_net_hide",
+        "dev_ifsioc_locked_net_hide",
+        "dev_ifsioc_net_hide",
+    ]
+
+
+def patch_net_ipv6_route(root: Path) -> list[str]:
+    rel = "net/ipv6/route.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <net/lwtunnel.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "rt6_dump_route_net_hide",
+        "int rt6_dump_route(struct fib6_info *rt, void *p_arg, unsigned int skip)",
+        "static int inet6_rtm_getroute(",
+        "\tif (rt == net->ipv6.fib6_null_entry)\n\t\treturn -1;",
+        (
+            "\tif (rt == net->ipv6.fib6_null_entry)\n"
+            "\t\treturn -1;\n"
+            "\t{\n"
+            "\t\tstruct fib6_nh *df_nh = rt->nh ? nexthop_fib6_nh(rt->nh) : rt->fib6_nh;\n\n"
+            "\t\tif (df_nh && df_nh->fib_nh_dev &&\n"
+            "\t\t    df_should_hide_netdev_current(df_nh->fib_nh_dev->name))\n"
+            "\t\t\treturn -1;\n"
+            "\t}"
+        ),
+        "df_should_hide_netdev_current(df_nh->fib_nh_dev->name)",
+    )
+    write_unix(p, text)
+    return ["include", "rt6_dump_route_net_hide"]
+
+
+def patch_net_ip6_fib(root: Path) -> list[str]:
+    rel = "net/ipv6/ip6_fib.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <net/ip6_route.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "ipv6_route_native_seq_show_net_hide",
+        "static int ipv6_route_native_seq_show(struct seq_file *seq, void *v)",
+        "static int ipv6_route_yield(",
+        "\tif (rt->nh)\n\t\tfib6_nh = nexthop_fib6_nh(rt->nh);",
+        (
+            "\tif (rt->nh)\n"
+            "\t\tfib6_nh = nexthop_fib6_nh(rt->nh);\n\n"
+            "\tif (fib6_nh && fib6_nh->fib_nh_dev &&\n"
+            "\t    df_should_hide_netdev_current(fib6_nh->fib_nh_dev->name)) {\n"
+            "\t\titer->w.leaf = NULL;\n"
+            "\t\treturn 0;\n"
+            "\t}"
+        ),
+        "df_should_hide_netdev_current(fib6_nh->fib_nh_dev->name)",
+    )
+    write_unix(p, text)
+    return ["include", "ipv6_route_native_seq_show_net_hide"]
 
 
 def patch_kallsyms(root: Path) -> list[str]:
@@ -1612,16 +1878,18 @@ def patch_kallsyms(root: Path) -> list[str]:
         "df_cpuinfo_",
         "df_meminfo_proc_show",
         "df_scale_meminfo_values",
-        "df_map_vma_ino",
+        "df_map_",
         "df_should_hide_vma",
         "df_is_hidden_netdev_",
         "df_should_hide_netdev_",
         "df_is_stable_fs_magic",
-        "df_perturb_ino_raw",
+        "df_perturb_",
         "df_shift_ts",
         "df_kernfs_",
-        "df_should_filter_path_name",
-        "df_maybe_redirect_prop_name",
+        "df_resolve_",
+        "df_sync_",
+        "df_should_filter_path_",
+        "df_maybe_redirect_prop_",
         "df_rewrite_prop_path_buf",
         "df_reset_all_locked",
         "df_handle_sys_reboot",
@@ -1859,6 +2127,7 @@ def main() -> int:
         ("fs/Makefile", patch_fs_makefile),
         ("kernel/reboot.c", patch_kernel_reboot),
         ("kernel/sys.c", patch_kernel_sys),
+        ("kernel/utsname_sysctl.c", patch_utsname_sysctl),
         ("kernel/sched/core.c", patch_sched_core),
         ("kernel/time/posix-timers.c", patch_posix_timers),
         ("drivers/char/random.c", patch_random),
@@ -1871,11 +2140,13 @@ def main() -> int:
         ("fs/proc/stat.c", patch_proc_stat),
         ("fs/proc/array.c", patch_proc_array),
         ("fs/proc/base.c", patch_proc_base),
+        ("fs/proc/fd.c", patch_proc_fd),
         ("fs/proc/task_mmu.c", patch_proc_task_mmu),
         ("fs/proc_namespace.c", patch_proc_namespace),
         ("fs/kernfs/file.c", patch_kernfs_file),
         ("fs/kernfs/dir.c", patch_kernfs_dir),
         ("fs/open.c", patch_fs_open),
+        ("fs/readdir.c", patch_fs_readdir),
         ("fs/stat.c", patch_fs_stat),
         ("fs/statfs.c", patch_fs_statfs),
         ("net/core/rtnetlink.c", patch_net_rtnetlink),
@@ -1884,6 +2155,8 @@ def main() -> int:
         ("net/ipv4/fib_trie.c", patch_net_fib_trie),
         ("net/ipv4/arp.c", patch_net_arp),
         ("net/ipv6/addrconf.c", patch_net_addrconf),
+        ("net/ipv6/route.c", patch_net_ipv6_route),
+        ("net/ipv6/ip6_fib.c", patch_net_ip6_fib),
         ("net/core/dev_ioctl.c", patch_net_dev_ioctl),
         ("drivers/kernelsu/manager/manager.c", patch_ksu_manager_headless),
         ("drivers/kernelsu/policy/allowlist.c", patch_ksu_allowlist_df_gate),

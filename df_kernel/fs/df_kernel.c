@@ -10,8 +10,10 @@
 #include <linux/ctype.h>
 #include <linux/dcache.h>
 #include <linux/errno.h>
+#include <linux/fcntl.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/fs_struct.h>
 #include <linux/init.h>
 #include <linux/jump_label.h>
 #include <linux/kernel.h>
@@ -115,6 +117,8 @@ struct df_file_redir_entry {
 static struct df_uid_table __rcu *g_df_uids;
 static struct df_pid_table __rcu *g_df_pids;
 static DECLARE_RWSEM(g_df_sem);
+static DEFINE_MUTEX(g_df_branch_lock);
+static atomic_t g_df_desired_enabled = ATOMIC_INIT(0);
 
 /* Profile state protected by g_df_sem */
 static char g_uname_release[65];
@@ -321,6 +325,9 @@ static bool df_is_excess_cpu_path(const char *p, u32 max_cores)
 	} else if (strncmp(p, "/devices/system/cpu/cpufreq/policy", 34) == 0) {
 		if (df_parse_cpu_index_after(p + 34, &idx) && idx >= max_cores)
 			return true;
+	} else if (strncmp(p, "/bus/cpu/devices/cpu", 20) == 0) {
+		if (df_parse_cpu_index_after(p + 20, &idx) && idx >= max_cores)
+			return true;
 	}
 	return false;
 }
@@ -341,6 +348,29 @@ void df_apply_uname(struct new_utsname *tmp)
 		strscpy(tmp->domainname, g_uname_domainname, sizeof(tmp->domainname));
 	up_read(&g_df_sem);
 	atomic64_inc(&g_hit_uname);
+}
+
+void df_apply_uts_sysctl(const char *procname, char *buf, size_t buf_sz)
+{
+	bool applied = false;
+
+	if (!procname || !buf || !buf_sz || !df_is_target_uid_current())
+		return;
+
+	down_read(&g_df_sem);
+	if (strcmp(procname, "osrelease") == 0 && g_uname_release[0]) {
+		strscpy(buf, g_uname_release, buf_sz);
+		applied = true;
+	} else if (strcmp(procname, "version") == 0 && g_uname_version[0]) {
+		strscpy(buf, g_uname_version, buf_sz);
+		applied = true;
+	} else if (strcmp(procname, "domainname") == 0 && g_uname_domainname[0]) {
+		strscpy(buf, g_uname_domainname, buf_sz);
+		applied = true;
+	}
+	up_read(&g_df_sem);
+	if (applied)
+		atomic64_inc(&g_hit_uname);
 }
 
 bool df_proc_version_show(struct seq_file *m)
@@ -440,6 +470,8 @@ void df_adjust_boottime_ts64(struct timespec64 *tp)
 		return;
 
 	off = READ_ONCE(g_uptime_offset_sec);
+	if (off > 315360000LL)
+		off = 315360000LL;
 	if (off > 0)
 		tp->tv_sec += off;
 }
@@ -452,6 +484,8 @@ u64 df_adjust_btime_sec(u64 btime_sec)
 		return btime_sec;
 
 	off = READ_ONCE(g_uptime_offset_sec);
+	if (off > 315360000LL)
+		off = 315360000LL;
 	if (off > 0 && btime_sec > (u64)off)
 		return btime_sec - (u64)off;
 	return btime_sec;
@@ -601,6 +635,8 @@ void df_apply_sysinfo(struct sysinfo *info)
 		return;
 
 	off = READ_ONCE(g_uptime_offset_sec);
+	if (off > 315360000LL)
+		off = 315360000LL;
 	if (off > 0)
 		info->uptime += off;
 
@@ -670,7 +706,7 @@ void df_apply_statfs(struct dentry *dentry, struct kstatfs *buf)
 		return;
 	}
 
-	bsize = buf->f_bsize ? (u64)buf->f_bsize : 4096ULL;
+	bsize = buf->f_frsize ? (u64)buf->f_frsize : (buf->f_bsize ? (u64)buf->f_bsize : 4096ULL);
 	/* Only scale large user-data partitions (>= 8 GiB) */
 	if (buf->f_blocks < div64_u64(8ULL << 30, bsize)) {
 		if (touched)
@@ -687,11 +723,14 @@ void df_apply_statfs(struct dentry *dentry, struct kstatfs *buf)
 
 		if (ab > buf->f_blocks)
 			ab = buf->f_blocks / 2ULL;
-		fb = ab + rb;
-		if (fb > buf->f_blocks)
-			fb = buf->f_blocks;
+		fb = (rb > buf->f_blocks - ab) ? buf->f_blocks : (ab + rb);
 		buf->f_bavail = ab;
 		buf->f_bfree = fb;
+	} else if (total_b > 0) {
+		if (buf->f_bfree > buf->f_blocks)
+			buf->f_bfree = buf->f_blocks;
+		if (buf->f_bavail > buf->f_bfree)
+			buf->f_bavail = buf->f_bfree;
 	}
 	atomic64_inc(&g_hit_statfs);
 }
@@ -889,21 +928,12 @@ static u32 df_biject32(u32 x, u32 salt)
 	return x;
 }
 
-static u64 df_perturb_ino_raw(struct inode *inode, u64 orig_ino)
+static u64 df_perturb_ino_val(u64 orig_ino, u32 salt)
 {
-	u32 salt, lo, v, guard;
+	u32 lo, v, guard;
 	u64 hi;
 
-	if (!inode || !inode->i_sb || orig_ino < 16ULL)
-		return orig_ino;
-	if (!df_is_stable_fs_magic(inode->i_sb->s_magic))
-		return orig_ino;
-	if (S_ISCHR(inode->i_mode) || S_ISBLK(inode->i_mode) ||
-	    S_ISFIFO(inode->i_mode) || S_ISSOCK(inode->i_mode))
-		return orig_ino;
-
-	salt = READ_ONCE(g_anti_homo_ino_salt);
-	if (!salt)
+	if (orig_ino < 16ULL || !salt)
 		return orig_ino;
 
 	hi = orig_ino & ~0xFFFFFFFFULL;
@@ -923,6 +953,22 @@ static u64 df_perturb_ino_raw(struct inode *inode, u64 orig_ino)
 	return hi | (u64)df_biject32(lo, salt);
 }
 
+static u64 df_perturb_ino_raw(struct inode *inode, u64 orig_ino)
+{
+	u32 salt;
+
+	if (!inode || !inode->i_sb || orig_ino < 16ULL)
+		return orig_ino;
+	if (!df_is_stable_fs_magic(inode->i_sb->s_magic))
+		return orig_ino;
+	if (S_ISCHR(inode->i_mode) || S_ISBLK(inode->i_mode) ||
+	    S_ISFIFO(inode->i_mode) || S_ISSOCK(inode->i_mode))
+		return orig_ino;
+
+	salt = READ_ONCE(g_anti_homo_ino_salt);
+	return df_perturb_ino_val(orig_ino, salt);
+}
+
 unsigned long df_map_vma_ino(struct file *file, unsigned long orig_ino)
 {
 	if (!file || !READ_ONCE(g_anti_homo_enabled) || !df_is_target_uid_current())
@@ -930,11 +976,35 @@ unsigned long df_map_vma_ino(struct file *file, unsigned long orig_ino)
 	return (unsigned long)df_perturb_ino_raw(file_inode(file), (u64)orig_ino);
 }
 
+unsigned long df_map_inode_ino(struct inode *inode, unsigned long orig_ino)
+{
+	if (!inode || !READ_ONCE(g_anti_homo_enabled) || !df_is_target_uid_current())
+		return orig_ino;
+	return (unsigned long)df_perturb_ino_raw(inode, (u64)orig_ino);
+}
+
+u64 df_map_dirent_ino(struct super_block *sb, u64 orig_ino, unsigned int d_type)
+{
+	u32 salt;
+
+	if (!sb || orig_ino < 16ULL ||
+	    !READ_ONCE(g_anti_homo_enabled) || !df_is_target_uid_current())
+		return orig_ino;
+	if (!df_is_stable_fs_magic(sb->s_magic))
+		return orig_ino;
+	if (d_type == DT_CHR || d_type == DT_BLK ||
+	    d_type == DT_FIFO || d_type == DT_SOCK)
+		return orig_ino;
+	salt = READ_ONCE(g_anti_homo_ino_salt);
+	return df_perturb_ino_val(orig_ino, salt);
+}
+
 bool df_should_hide_vma(struct vm_area_struct *vma)
 {
 	struct file *file;
 	struct dentry *dentry;
 	const char *dname;
+	bool hide = false;
 
 	if (!vma || !df_is_target_uid_current())
 		return false;
@@ -944,11 +1014,14 @@ bool df_should_hide_vma(struct vm_area_struct *vma)
 	dentry = file->f_path.dentry;
 	if (!dentry)
 		return false;
-	dname = (const char *)dentry->d_name.name;
-	if (!dname)
-		return false;
-	if (strncmp(dname, "memfd:art_jit_slab", 18) == 0 ||
-	    strncmp(dname, "memfd:anon_jit", 14) == 0) {
+	rcu_read_lock();
+	dname = (const char *)READ_ONCE(dentry->d_name.name);
+	if (dname &&
+	    (strncmp(dname, "memfd:art_jit_slab", 18) == 0 ||
+	     strncmp(dname, "memfd:anon_jit", 14) == 0))
+		hide = true;
+	rcu_read_unlock();
+	if (hide) {
 		atomic64_inc(&g_hit_filter);
 		return true;
 	}
@@ -1010,6 +1083,13 @@ void df_apply_stat(const struct path *path, struct kstat *stat)
 			df_shift_ts(&stat->atime, now_sec, red_sec, nsec_mix);
 			if (stat->ctime.tv_sec < stat->mtime.tv_sec)
 				stat->ctime = stat->mtime;
+			if (stat->result_mask & STATX_BTIME) {
+				df_shift_ts(&stat->btime, now_sec, red_sec, nsec_mix);
+				if (stat->btime.tv_sec > stat->mtime.tv_sec ||
+				    (stat->btime.tv_sec == stat->mtime.tv_sec &&
+				     stat->btime.tv_nsec > stat->mtime.tv_nsec))
+					stat->btime = stat->mtime;
+			}
 		}
 	}
 	atomic64_inc(&g_hit_stat);
@@ -1285,8 +1365,11 @@ static bool df_kernfs_try_battery_show(struct seq_file *sf, const char *kpath)
 	} else if (strcmp(attr, "first_usage_date") == 0) {
 		seq_puts(sf, "2025-08-01\n");
 	} else if (strcmp(attr, "uevent") == 0) {
+		clen = slen < (sizeof(sname) - 1) ? slen : (sizeof(sname) - 1);
+		memcpy(sname, ps, clen);
+		sname[clen] = '\0';
 		seq_printf(sf,
-			   "POWER_SUPPLY_NAME=battery\n"
+			   "POWER_SUPPLY_NAME=%s\n"
 			   "POWER_SUPPLY_TYPE=Battery\n"
 			   "POWER_SUPPLY_STATUS=Discharging\n"
 			   "POWER_SUPPLY_PRESENT=1\n"
@@ -1304,6 +1387,7 @@ static bool df_kernfs_try_battery_show(struct seq_file *sf, const char *kpath)
 			   "POWER_SUPPLY_CHARGE_FULL_DESIGN=%llu\n"
 			   "POWER_SUPPLY_CYCLE_COUNT=%u\n"
 			   "POWER_SUPPLY_SERIAL_NUMBER=%s\n",
+			   sname,
 			   bs.lvl,
 			   cap_lvl,
 			   bs.mv * 1000,
@@ -1404,6 +1488,50 @@ bool df_kernfs_seq_show(struct seq_file *sf, struct kernfs_node *kn)
 	return handled;
 }
 
+/* Intercept sysfs bin_attribute reads (e.g. /sys/firmware/devicetree/base/*) */
+bool df_kernfs_bin_read(struct kernfs_node *kn, char *buf, size_t count,
+			loff_t pos, ssize_t *out_len)
+{
+	char kpath[DF_MAX_SYSFS_PATH];
+	int plen;
+	u32 i;
+	bool handled = false;
+
+	if (!kn || !buf || !out_len || !df_is_target_uid_current())
+		return false;
+
+	plen = kernfs_path_from_node(kn, NULL, kpath, sizeof(kpath));
+	if (plen <= 0 || plen >= (int)sizeof(kpath))
+		return false;
+
+	down_read(&g_df_sem);
+	if (g_sysfs_entries && g_sysfs_count > 0) {
+		for (i = 0; i < g_sysfs_count; i++) {
+			if (g_sysfs_entries[i].path_len == (u16)plen &&
+			    memcmp(g_sysfs_entries[i].path, kpath, plen) == 0) {
+				size_t vlen = g_sysfs_entries[i].val_len;
+
+				if (pos < 0) {
+					*out_len = -EINVAL;
+				} else if ((size_t)pos >= vlen) {
+					*out_len = 0;
+				} else {
+					size_t n = min_t(size_t, count, vlen - (size_t)pos);
+					memcpy(buf, g_sysfs_entries[i].val + pos, n);
+					*out_len = (ssize_t)n;
+				}
+				handled = true;
+				break;
+			}
+		}
+	}
+	up_read(&g_df_sem);
+
+	if (handled)
+		atomic64_inc(&g_hit_sysfs);
+	return handled;
+}
+
 bool df_kernfs_should_filter_child(struct kernfs_node *parent, struct kernfs_node *child)
 {
 	char kpath[DF_MAX_SYSFS_PATH];
@@ -1453,49 +1581,157 @@ bool df_kernfs_should_filter_child(struct kernfs_node *parent, struct kernfs_nod
 
 /* ==================== path rules & property redirection ==================== */
 
-/* Collapse repeated '/' and '/./' components into stack buffer */
+/* Lexically canonicalize absolute path: collapse '//', '/./', and resolve '/../' */
 static const char *df_norm_path(const char *in, char *buf, size_t bsz, size_t *out_len)
 {
 	size_t oi = 0;
 	const char *p = in;
 
-	if (!strstr(in, "//") && !strstr(in, "/./")) {
-		*out_len = strlen(in);
+	if (!in || bsz < 2) {
+		if (out_len)
+			*out_len = 0;
+		return "";
+	}
+	if (in[0] != '/') {
+		if (out_len)
+			*out_len = strlen(in);
 		return in;
 	}
-	while (*p && oi + 1 < bsz) {
-		if (*p == '/') {
-			buf[oi++] = '/';
-			while (*p == '/')
-				p++;
-			while (p[0] == '.' && (p[1] == '/' || p[1] == '\0')) {
-				p++;
-				while (*p == '/')
-					p++;
-			}
-		} else {
-			buf[oi++] = *p++;
+	if (!strstr(in, "//") && !strstr(in, "/.")) {
+		size_t l = strlen(in);
+		if (l <= 1 || in[l - 1] != '/') {
+			if (out_len)
+				*out_len = l;
+			return in;
 		}
 	}
-	while (oi > 1 && buf[oi - 1] == '/')
+
+	buf[oi++] = '/';
+	while (*p) {
+		const char *seg;
+		size_t slen;
+
+		while (*p == '/')
+			p++;
+		if (!*p)
+			break;
+		seg = p;
+		while (*p && *p != '/')
+			p++;
+		slen = (size_t)(p - seg);
+		if (slen == 1 && seg[0] == '.')
+			continue;
+		if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
+			if (oi > 1) {
+				while (oi > 1 && buf[oi - 1] != '/')
+					oi--;
+				if (oi > 1)
+					oi--;
+			}
+			continue;
+		}
+		if (oi > 1) {
+			if (oi + 1 >= bsz)
+				break;
+			buf[oi++] = '/';
+		}
+		if (oi + slen >= bsz) {
+			size_t avail = bsz - 1 - oi;
+			if (avail > 0) {
+				memcpy(buf + oi, seg, avail);
+				oi += avail;
+			}
+			break;
+		}
+		memcpy(buf + oi, seg, slen);
+		oi += slen;
+	}
+	if (oi > 1 && buf[oi - 1] == '/')
 		oi--;
 	buf[oi] = '\0';
-	*out_len = oi;
+	if (out_len)
+		*out_len = oi;
 	return buf;
 }
 
-bool df_should_filter_path_name(const char *path_str)
+/* Resolve relative (dfd, rel) or absolute path to canonical form in caller's stack buffer */
+static const char *df_resolve_at_path(int dfd, const char *path_str,
+				      char *out, size_t out_sz, size_t *out_len)
 {
-	char norm_buf[256];
+	char *kbuf, *dp_buf, *joined, *base;
+	const char *res;
+	int n;
+
+	if (!path_str || !path_str[0] || out_sz < 2)
+		return NULL;
+	if (path_str[0] == '/')
+		return df_norm_path(path_str, out, out_sz, out_len);
+
+	kbuf = kmalloc(1024, GFP_KERNEL);
+	if (!kbuf)
+		return NULL;
+	dp_buf = kbuf;
+	joined = kbuf + 512;
+
+	if (dfd == AT_FDCWD) {
+		struct path pwd;
+
+		if (!current->fs) {
+			kfree(kbuf);
+			return NULL;
+		}
+		get_fs_pwd(current->fs, &pwd);
+		base = d_path(&pwd, dp_buf, 512);
+		path_put(&pwd);
+	} else if (dfd >= 0) {
+		struct fd f = fdget_raw(dfd);
+
+		if (!f.file) {
+			kfree(kbuf);
+			return NULL;
+		}
+		base = d_path(&f.file->f_path, dp_buf, 512);
+		fdput(f);
+	} else {
+		kfree(kbuf);
+		return NULL;
+	}
+
+	if (IS_ERR(base) || base[0] != '/') {
+		kfree(kbuf);
+		return NULL;
+	}
+	n = snprintf(joined, 512, "%s/%s", base, path_str);
+	if (n <= 0 || n >= 512) {
+		kfree(kbuf);
+		return NULL;
+	}
+	res = df_norm_path(joined, out, out_sz, out_len);
+	if (res == joined) {
+		size_t c = (*out_len < out_sz - 1) ? *out_len : (out_sz - 1);
+		memcpy(out, joined, c);
+		out[c] = '\0';
+		*out_len = c;
+		res = out;
+	}
+	kfree(kbuf);
+	return res;
+}
+
+bool df_should_filter_path_at(int dfd, const char *path_str)
+{
+	char norm_buf[512];
 	const char *np;
 	u32 cores, i;
 	size_t plen = 0;
 	bool filtered = false;
 
-	if (!path_str || path_str[0] != '/' || !df_is_target_uid_current())
+	if (!path_str || !path_str[0] || !df_is_target_uid_current())
 		return false;
 
-	np = df_norm_path(path_str, norm_buf, sizeof(norm_buf), &plen);
+	np = df_resolve_at_path(dfd, path_str, norm_buf, sizeof(norm_buf), &plen);
+	if (!np || np[0] != '/')
+		return false;
 
 	cores = READ_ONCE(g_target_cpu_cores);
 	if (cores && df_is_excess_cpu_path(np, cores)) {
@@ -1525,27 +1761,56 @@ bool df_should_filter_path_name(const char *path_str)
 	return filtered;
 }
 
-struct filename *df_maybe_redirect_prop_name(const char *orig_name)
+bool df_should_filter_path_name(const char *path_str)
 {
-	char norm_buf[256];
+	return df_should_filter_path_at(AT_FDCWD, path_str);
+}
+
+struct filename *df_maybe_redirect_prop_at(int dfd, const char *orig_name)
+{
+	char norm_buf[512];
 	char alt[512];
-	const char *rest;
+	const char *np, *rest;
 	size_t orig_len = 0, rest_len;
 	struct filename *fn = NULL;
+	bool is_target, is_prop_redir;
 	u32 i;
 
-	if (!orig_name || orig_name[0] != '/')
+	if (!orig_name || !orig_name[0])
 		return NULL;
 
-	orig_name = df_norm_path(orig_name, norm_buf, sizeof(norm_buf), &orig_len);
+	is_target = df_is_target_uid_current();
+	is_prop_redir = is_target || df_is_prop_redir_current();
+	if (!is_prop_redir)
+		return NULL;
 
-	if (strncmp(orig_name, DF_PROP_ORIG_PREFIX, DF_PROP_ORIG_LEN) == 0) {
-		if (!df_is_prop_redir_current())
+	np = df_resolve_at_path(dfd, orig_name, norm_buf, sizeof(norm_buf), &orig_len);
+	if (!np || np[0] != '/')
+		return NULL;
+
+	/* Handle both exact "/dev/__properties__" (len 19) and "/dev/__properties__/..." */
+	if (orig_len == DF_PROP_ORIG_LEN - 1 &&
+	    memcmp(np, DF_PROP_ORIG_PREFIX, DF_PROP_ORIG_LEN - 1) == 0) {
+		down_read(&g_df_sem);
+		if (g_prop_dir_len > 0 && (size_t)g_prop_dir_len + 1 < sizeof(alt)) {
+			memcpy(alt, g_prop_dir, g_prop_dir_len + 1);
+			fn = getname_kernel(alt);
+			if (IS_ERR(fn))
+				fn = NULL;
+		}
+		up_read(&g_df_sem);
+
+		if (fn)
+			atomic64_inc(&g_hit_prop_redir);
+		return fn;
+	}
+
+	if (orig_len >= DF_PROP_ORIG_LEN &&
+	    memcmp(np, DF_PROP_ORIG_PREFIX, DF_PROP_ORIG_LEN) == 0) {
+		rest = np + DF_PROP_ORIG_LEN;
+		if (!*rest)
 			return NULL;
-		rest = orig_name + DF_PROP_ORIG_LEN;
-		if (!*rest || strstr(rest, ".."))
-			return NULL;
-		rest_len = strlen(rest);
+		rest_len = orig_len - DF_PROP_ORIG_LEN;
 
 		down_read(&g_df_sem);
 		if (g_prop_dir_len > 0 &&
@@ -1564,10 +1829,10 @@ struct filename *df_maybe_redirect_prop_name(const char *orig_name)
 		return fn;
 	}
 
-	if (!df_is_target_uid_current())
+	if (!is_target)
 		return NULL;
 
-	if (!READ_ONCE(g_file_redir_count) || strstr(orig_name, ".."))
+	if (!READ_ONCE(g_file_redir_count))
 		return NULL;
 
 	down_read(&g_df_sem);
@@ -1577,7 +1842,7 @@ struct filename *df_maybe_redirect_prop_name(const char *orig_name)
 			u16 dlen = g_file_redirs[i].dst_len;
 
 			if (orig_len == slen &&
-			    memcmp(orig_name, g_file_redirs[i].src, slen) == 0) {
+			    memcmp(np, g_file_redirs[i].src, slen) == 0) {
 				if ((size_t)dlen + 1 < sizeof(alt)) {
 					memcpy(alt, g_file_redirs[i].dst, dlen + 1);
 					fn = getname_kernel(alt);
@@ -1586,9 +1851,9 @@ struct filename *df_maybe_redirect_prop_name(const char *orig_name)
 				}
 				break;
 			}
-			if (orig_len > slen && orig_name[slen] == '/' &&
-			    memcmp(orig_name, g_file_redirs[i].src, slen) == 0) {
-				rest = orig_name + slen;
+			if (orig_len > slen && np[slen] == '/' &&
+			    memcmp(np, g_file_redirs[i].src, slen) == 0) {
+				rest = np + slen;
 				rest_len = orig_len - slen;
 				if ((size_t)dlen + rest_len + 1 < sizeof(alt)) {
 					memcpy(alt, g_file_redirs[i].dst, dlen);
@@ -1608,11 +1873,16 @@ struct filename *df_maybe_redirect_prop_name(const char *orig_name)
 	return fn;
 }
 
+struct filename *df_maybe_redirect_prop_name(const char *orig_name)
+{
+	return df_maybe_redirect_prop_at(AT_FDCWD, orig_name);
+}
+
 bool df_rewrite_prop_path_buf(const char *in_path, char *out_buf, size_t out_sz)
 {
 	bool rewritten = false;
 	bool is_target;
-	size_t in_len;
+	size_t in_len, match_len;
 	u32 i;
 
 	if (!in_path || !out_buf || out_sz < DF_PROP_ORIG_LEN + 2)
@@ -1623,26 +1893,33 @@ bool df_rewrite_prop_path_buf(const char *in_path, char *out_buf, size_t out_sz)
 		return false;
 
 	in_len = strlen(in_path);
+	match_len = in_len;
+	/* Strip trailing " (deleted)" (10 bytes) so hot-swapped _vf / prop_area mappings never leak */
+	if (match_len > 10 && memcmp(in_path + match_len - 10, " (deleted)", 10) == 0)
+		match_len -= 10;
+
 	down_read(&g_df_sem);
 	if (is_target && g_file_redirs && g_file_redir_count > 0) {
 		for (i = 0; i < g_file_redir_count; i++) {
 			u16 dlen = g_file_redirs[i].dst_len;
 			u16 slen = g_file_redirs[i].src_len;
 
-			if (in_len == dlen &&
+			if (match_len == dlen &&
 			    memcmp(in_path, g_file_redirs[i].dst, dlen) == 0) {
 				if ((size_t)slen + 1 <= out_sz) {
-					memcpy(out_buf, g_file_redirs[i].src, slen + 1);
+					memcpy(out_buf, g_file_redirs[i].src, slen);
+					out_buf[slen] = '\0';
 					rewritten = true;
 				}
 				break;
 			}
-			if (in_len > dlen && in_path[dlen] == '/' &&
+			if (match_len > dlen && in_path[dlen] == '/' &&
 			    memcmp(in_path, g_file_redirs[i].dst, dlen) == 0) {
-				size_t rlen = in_len - dlen;
+				size_t rlen = match_len - dlen;
 				if ((size_t)slen + rlen + 1 <= out_sz) {
 					memcpy(out_buf, g_file_redirs[i].src, slen);
-					memcpy(out_buf + slen, in_path + dlen, rlen + 1);
+					memcpy(out_buf + slen, in_path + dlen, rlen);
+					out_buf[slen + rlen] = '\0';
 					rewritten = true;
 				}
 				break;
@@ -1650,14 +1927,18 @@ bool df_rewrite_prop_path_buf(const char *in_path, char *out_buf, size_t out_sz)
 		}
 	}
 	if (!rewritten && g_prop_dir_len > 0 &&
-	    strncmp(in_path, g_prop_dir, g_prop_dir_len) == 0 &&
+	    match_len > (size_t)g_prop_dir_len + 1 &&
+	    memcmp(in_path, g_prop_dir, g_prop_dir_len) == 0 &&
 	    in_path[g_prop_dir_len] == '/') {
 		const char *rest = in_path + g_prop_dir_len + 1;
-		size_t rlen = strlen(rest);
+		size_t rlen = match_len - (size_t)g_prop_dir_len - 1;
 
-		if (DF_PROP_ORIG_LEN + rlen + 1 <= out_sz) {
+		/* Never rewrite internal _vf paths into /dev/__properties__/_vf/... */
+		if (!(rlen >= 3 && memcmp(rest, "_vf", 3) == 0 && (rlen == 3 || rest[3] == '/')) &&
+		    DF_PROP_ORIG_LEN + rlen + 1 <= out_sz) {
 			memcpy(out_buf, DF_PROP_ORIG_PREFIX, DF_PROP_ORIG_LEN);
-			memcpy(out_buf + DF_PROP_ORIG_LEN, rest, rlen + 1);
+			memcpy(out_buf + DF_PROP_ORIG_LEN, rest, rlen);
+			out_buf[DF_PROP_ORIG_LEN + rlen] = '\0';
 			rewritten = true;
 		}
 	}
@@ -1889,9 +2170,25 @@ static void df_reset_all_locked(void)
 	WRITE_ONCE(g_file_redir_count, 0);
 	g_prop_dir[0] = '\0';
 	WRITE_ONCE(g_prop_dir_len, 0);
+	atomic_set(&g_df_desired_enabled, 0);
+}
 
-	if (static_key_enabled(&df_enabled_key))
-		static_branch_disable(&df_enabled_key);
+/* Synchronize df_enabled_key strictly OUTSIDE g_df_sem to eliminate
+ * cpu_hotplug_lock -> kernfs_rwsem -> g_df_sem -> cpu_hotplug_lock deadlock. */
+static void df_sync_static_branches(void)
+{
+	bool want;
+
+	mutex_lock(&g_df_branch_lock);
+	want = atomic_read(&g_df_desired_enabled) != 0;
+	if (want) {
+		if (!static_key_enabled(&df_enabled_key))
+			static_branch_enable(&df_enabled_key);
+	} else {
+		if (static_key_enabled(&df_enabled_key))
+			static_branch_disable(&df_enabled_key);
+	}
+	mutex_unlock(&g_df_branch_lock);
 }
 
 int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *arg)
@@ -1945,24 +2242,20 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 	}
 
 	case DF_CMD_RESET:
+		atomic_set(&g_df_desired_enabled, 0);
+		df_sync_static_branches();
 		down_write(&g_df_sem);
 		df_reset_all_locked();
 		up_write(&g_df_sem);
+		df_sync_static_branches();
 		return 0;
 
 	case DF_CMD_SET_ENABLE: {
 		u32 en = 0;
 		if (!arg || copy_from_user(&en, arg, sizeof(en)))
 			return -EFAULT;
-		down_write(&g_df_sem);
-		if (en) {
-			if (!static_key_enabled(&df_enabled_key))
-				static_branch_enable(&df_enabled_key);
-		} else {
-			if (static_key_enabled(&df_enabled_key))
-				static_branch_disable(&df_enabled_key);
-		}
-		up_write(&g_df_sem);
+		atomic_set(&g_df_desired_enabled, en ? 1 : 0);
+		df_sync_static_branches();
 		return 0;
 	}
 
@@ -2030,6 +2323,8 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 			return -EFAULT;
 		if (req.uptime_offset_sec < 0)
 			req.uptime_offset_sec = 0;
+		if (req.uptime_offset_sec > 315360000LL)
+			req.uptime_offset_sec = 315360000LL;
 		WRITE_ONCE(g_uptime_offset_sec, req.uptime_offset_sec);
 		return 0;
 	}
@@ -2375,7 +2670,8 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 			return -EFAULT;
 		req.domainname[sizeof(req.domainname) - 1] = '\0';
 		down_write(&g_df_sem);
-		strscpy(g_uname_domainname, req.domainname, sizeof(g_uname_domainname));
+		if (req.domainname[0])
+			strscpy(g_uname_domainname, req.domainname, sizeof(g_uname_domainname));
 		WRITE_ONCE(g_anti_homo_ino_salt, req.ino_salt);
 		WRITE_ONCE(g_anti_homo_time_reduce_sec, req.time_reduce_sec);
 		WRITE_ONCE(g_anti_homo_time_nsec_salt, req.time_nsec_salt);

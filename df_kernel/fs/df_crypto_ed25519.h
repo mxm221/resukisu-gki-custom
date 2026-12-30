@@ -7,6 +7,7 @@
 #include <linux/types.h>
 #include <linux/string.h>
 #include <linux/slab.h>
+#include <linux/errno.h>
 #ifndef UINT32_C
 #define UINT32_C(x) (x##U)
 #endif
@@ -127,7 +128,7 @@ static int ge_frombytes_negate_vartime(ge_p3 *h, const unsigned char *s);
 
 static void ge_add(ge_p1p1 *r, const ge_p3 *p, const ge_cached *q);
 static void ge_sub(ge_p1p1 *r, const ge_p3 *p, const ge_cached *q);
-static void ge_double_scalarmult_vartime(ge_p2 *r, const unsigned char *a, const ge_p3 *A, const unsigned char *b);
+static int ge_double_scalarmult_vartime(ge_p2 *r, const unsigned char *a, const ge_p3 *A, const unsigned char *b);
 static void ge_madd(ge_p1p1 *r, const ge_p3 *p, const ge_precomp *q);
 static void ge_msub(ge_p1p1 *r, const ge_p3 *p, const ge_precomp *q);
 
@@ -1775,7 +1776,7 @@ struct df_dsm_scratch {
     ge_cached Ai[8]; /* A,3A,5A,7A,9A,11A,13A,15A */
 };
 
-static void ge_double_scalarmult_vartime(ge_p2 *r, const unsigned char *a, const ge_p3 *A, const unsigned char *b) {
+static int ge_double_scalarmult_vartime(ge_p2 *r, const unsigned char *a, const ge_p3 *A, const unsigned char *b) {
 #ifdef __KERNEL__
     struct df_dsm_scratch *sc = kmalloc(sizeof(*sc), GFP_KERNEL);
     signed char *aslide;
@@ -1794,8 +1795,7 @@ static void ge_double_scalarmult_vartime(ge_p2 *r, const unsigned char *a, const
     int i;
 #ifdef __KERNEL__
     if (!sc) {
-        ge_p2_0(r);
-        return;
+        return -ENOMEM;
     }
 #endif
     aslide = sc->aslide;
@@ -1859,6 +1859,7 @@ static void ge_double_scalarmult_vartime(ge_p2 *r, const unsigned char *a, const
 #ifdef __KERNEL__
     kfree(sc);
 #endif
+    return 0;
 }
 
 
@@ -3276,7 +3277,9 @@ static int df_ed25519_verify(const unsigned char *signature, const unsigned char
     df_sha512_final(&hash, h);
     
     sc_reduce(h);
-    ge_double_scalarmult_vartime(&R, h, &A, signature + 32);
+    if (ge_double_scalarmult_vartime(&R, h, &A, signature + 32) != 0) {
+        return 0;
+    }
     ge_tobytes(checker, &R);
 
     if (!consttime_equal(checker, signature)) {
