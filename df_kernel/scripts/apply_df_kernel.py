@@ -532,6 +532,24 @@ def patch_arm64_vdso(root: Path) -> list[str]:
         ),
         "sym_to_pfn(df_vvar_fallback_store.data)",
     )
+    text = replace_in_function(
+        text,
+        rel,
+        "vvar_fault_timens_df_bypass",
+        "static vm_fault_t vvar_fault(const struct vm_special_mapping *sm,",
+        "static int __setup_additional_pages(",
+        "\t\tif (!timens_page)\n\t\t\treturn VM_FAULT_SIGBUS;\n\t\tpfn = sym_to_pfn(vdso_data);",
+        (
+            "\t\tif (!timens_page)\n"
+            "\t\t\treturn VM_FAULT_SIGBUS;\n"
+            "\t\tif (likely(vma->vm_mm == current->mm) && df_is_target_uid_current()) {\n"
+            "\t\t\tpfn = sym_to_pfn(df_vvar_fallback_store.data);\n"
+            "\t\t\tbreak;\n"
+            "\t\t}\n"
+            "\t\tpfn = sym_to_pfn(vdso_data);"
+        ),
+        "if (!timens_page)\n\t\t\treturn VM_FAULT_SIGBUS;\n\t\tif (likely(vma->vm_mm == current->mm) && df_is_target_uid_current())",
+    )
     text = replace_exact_once(
         text,
         rel,
@@ -581,11 +599,11 @@ def patch_lib_vdso_gettimeofday(root: Path) -> list[str]:
         "\t\tsmp_rmb();\n\n\t\tts->tv_sec = vdso_ts->sec;",
         (
             "\t\tsmp_rmb();\n\n"
-            "\t\tif (unlikely(!vdso_clocksource_ok(vd)))\n"
+            "\t\tif (unlikely(READ_ONCE(vd->clock_mode) == VDSO_CLOCKMODE_NONE))\n"
             "\t\t\treturn -1;\n\n"
             "\t\tts->tv_sec = vdso_ts->sec;"
         ),
-        "if (unlikely(!vdso_clocksource_ok(vd)))",
+        "READ_ONCE(vd->clock_mode) == VDSO_CLOCKMODE_NONE",
     )
     text = replace_in_function(
         text,
@@ -593,13 +611,32 @@ def patch_lib_vdso_gettimeofday(root: Path) -> list[str]:
         "gettimeofday_tz_clocksource_ok",
         "__cvdso_gettimeofday_data(const struct vdso_data *vd,",
         "__cvdso_gettimeofday(struct __kernel_old_timeval *tv,",
-        "\t\ttz->tz_minuteswest = vd[CS_HRES_COARSE].tz_minuteswest;",
         (
-            "\t\tif (unlikely(!vdso_clocksource_ok(&vd[CS_HRES_COARSE])))\n"
-            "\t\t\treturn gettimeofday_fallback(tv, tz);\n\n"
-            "\t\ttz->tz_minuteswest = vd[CS_HRES_COARSE].tz_minuteswest;"
+            "\tif (unlikely(tz != NULL)) {\n"
+            "\t\tif (IS_ENABLED(CONFIG_TIME_NS) &&\n"
+            "\t\t    vd->clock_mode == VDSO_CLOCKMODE_TIMENS)\n"
+            "\t\t\tvd = __arch_get_timens_vdso_data(vd);\n\n"
+            "\t\ttz->tz_minuteswest = vd[CS_HRES_COARSE].tz_minuteswest;\n"
+            "\t\ttz->tz_dsttime = vd[CS_HRES_COARSE].tz_dsttime;\n"
+            "\t}"
         ),
-        "vdso_clocksource_ok(&vd[CS_HRES_COARSE])",
+        (
+            "\tif (unlikely(tz != NULL)) {\n"
+            "\t\ts32 df_cm = READ_ONCE(vd[CS_HRES_COARSE].clock_mode);\n\n"
+            "\t\tif (unlikely(df_cm == VDSO_CLOCKMODE_NONE))\n"
+            "\t\t\treturn gettimeofday_fallback(tv, tz);\n"
+            "\t\tif (IS_ENABLED(CONFIG_TIME_NS) &&\n"
+            "\t\t    df_cm == VDSO_CLOCKMODE_TIMENS) {\n"
+            "\t\t\tvd = __arch_get_timens_vdso_data(vd);\n"
+            "\t\t\tbarrier();\n"
+            "\t\t\tif (unlikely(READ_ONCE(vd[CS_HRES_COARSE].clock_mode) == VDSO_CLOCKMODE_NONE))\n"
+            "\t\t\t\treturn gettimeofday_fallback(tv, tz);\n"
+            "\t\t}\n\n"
+            "\t\ttz->tz_minuteswest = READ_ONCE(vd[CS_HRES_COARSE].tz_minuteswest);\n"
+            "\t\ttz->tz_dsttime = READ_ONCE(vd[CS_HRES_COARSE].tz_dsttime);\n"
+            "\t}"
+        ),
+        "s32 df_cm = READ_ONCE(vd[CS_HRES_COARSE].clock_mode);",
     )
     text = replace_in_function(
         text,
@@ -607,13 +644,36 @@ def patch_lib_vdso_gettimeofday(root: Path) -> list[str]:
         "clock_getres_clocksource_ok",
         "int __cvdso_clock_getres_common(const struct vdso_data *vd, clockid_t clock,",
         "int __cvdso_clock_getres_data(",
-        "\tmsk = 1U << clock;",
         (
-            "\tif (unlikely(!vdso_clocksource_ok(&vd[CS_HRES_COARSE])))\n"
-            "\t\treturn -1;\n\n"
+            "\tif (IS_ENABLED(CONFIG_TIME_NS) &&\n"
+            "\t    vd->clock_mode == VDSO_CLOCKMODE_TIMENS)\n"
+            "\t\tvd = __arch_get_timens_vdso_data(vd);\n\n"
+            "\t/*\n"
+            "\t * Convert the clockid to a bitmask and use it to check which\n"
+            "\t * clocks are handled in the VDSO directly.\n"
+            "\t */\n"
             "\tmsk = 1U << clock;"
         ),
-        "vdso_clocksource_ok(&vd[CS_HRES_COARSE])",
+        (
+            "\t{\n"
+            "\t\ts32 df_cm = READ_ONCE(vd[CS_HRES_COARSE].clock_mode);\n\n"
+            "\t\tif (unlikely(df_cm == VDSO_CLOCKMODE_NONE))\n"
+            "\t\t\treturn -1;\n"
+            "\t\tif (IS_ENABLED(CONFIG_TIME_NS) &&\n"
+            "\t\t    df_cm == VDSO_CLOCKMODE_TIMENS) {\n"
+            "\t\t\tvd = __arch_get_timens_vdso_data(vd);\n"
+            "\t\t\tbarrier();\n"
+            "\t\t\tif (unlikely(READ_ONCE(vd[CS_HRES_COARSE].clock_mode) == VDSO_CLOCKMODE_NONE))\n"
+            "\t\t\t\treturn -1;\n"
+            "\t\t}\n"
+            "\t}\n\n"
+            "\t/*\n"
+            "\t * Convert the clockid to a bitmask and use it to check which\n"
+            "\t * clocks are handled in the VDSO directly.\n"
+            "\t */\n"
+            "\tmsk = 1U << clock;"
+        ),
+        "s32 df_cm = READ_ONCE(vd[CS_HRES_COARSE].clock_mode);",
     )
     write_unix(p, text)
     return ["do_coarse_clocksource_ok", "gettimeofday_tz_clocksource_ok", "clock_getres_clocksource_ok"]

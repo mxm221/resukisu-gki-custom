@@ -2942,7 +2942,7 @@ static void df_remap_prop_vmas_current(bool allow_mt)
 	kfree(path_buf);
 }
 
-#define DF_VVAR_ZAP_BATCH	256U
+#define DF_VVAR_ZAP_BATCH	512U
 
 static bool df_is_target_task_rcu(struct task_struct *p)
 {
@@ -2987,15 +2987,16 @@ static bool df_is_target_task_rcu(struct task_struct *p)
 	return false;
 }
 
-/* Zap vvar PTEs on already-running scoped tasks so next vDSO call faults in fallback page.
+/* Zap vvar PTEs on already-running scoped tasks (or all app tasks on disable/reset)
+ * so next vDSO call faults in the right vvar page.
  * Must be called strictly OUTSIDE g_df_sem and any non-sleepable lock. */
-static void df_zap_vvar_scoped_tasks(void)
+static void df_zap_vvar_scoped_tasks(bool zap_all_apps)
 {
 	struct task_struct **tasks;
 	struct task_struct *p;
 	u32 cnt = 0, i;
 
-	if (!static_branch_unlikely(&df_enabled_key))
+	if (!zap_all_apps && !static_branch_unlikely(&df_enabled_key))
 		return;
 
 	tasks = kmalloc_array(DF_VVAR_ZAP_BATCH, sizeof(*tasks), GFP_KERNEL);
@@ -3008,8 +3009,13 @@ static void df_zap_vvar_scoped_tasks(void)
 			break;
 		if ((p->flags & PF_KTHREAD) || !READ_ONCE(p->mm))
 			continue;
-		if (!df_is_target_task_rcu(p))
+		if (zap_all_apps) {
+			const struct cred *cred = __task_cred(p);
+			if (!cred || from_kuid_munged(&init_user_ns, cred->uid) < 10000U)
+				continue;
+		} else if (!df_is_target_task_rcu(p)) {
 			continue;
+		}
 		if (refcount_inc_not_zero(&p->usage))
 			tasks[cnt++] = p;
 	}
@@ -3199,6 +3205,7 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 		df_reset_all_locked();
 		up_write(&g_df_sem);
 		df_sync_static_branches();
+		df_zap_vvar_scoped_tasks(true);
 		return 0;
 
 	case DF_CMD_SET_ENABLE: {
@@ -3207,8 +3214,7 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 			return -EFAULT;
 		atomic_set(&g_df_desired_enabled, en ? 1 : 0);
 		df_sync_static_branches();
-		if (en)
-			df_zap_vvar_scoped_tasks();
+		df_zap_vvar_scoped_tasks(!en);
 		return 0;
 	}
 
@@ -3246,7 +3252,7 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 		up_write(&g_df_sem);
 		if (otbl)
 			kfree_rcu(otbl, rcu);
-		df_zap_vvar_scoped_tasks();
+		df_zap_vvar_scoped_tasks(true);
 		return 0;
 	}
 
@@ -3570,6 +3576,7 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 		up_write(&g_df_sem);
 		if (otbl)
 			kfree_rcu(otbl, rcu);
+		df_zap_vvar_scoped_tasks(true);
 		return 0;
 	}
 
@@ -3577,7 +3584,7 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 		struct df_cmd_scope_pid req;
 		struct df_pid_table *ntbl, *otbl;
 		u32 i, cnt = 0;
-		bool exists = false;
+		bool exists = false, evicted = false;
 
 		if (!arg || copy_from_user(&req, arg, sizeof(req)))
 			return -EFAULT;
@@ -3605,6 +3612,7 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 				memmove(&ntbl->entries[0], &ntbl->entries[1],
 					sizeof(ntbl->entries[0]) * (DF_MAX_SCOPE_PIDS - 1));
 				cnt = DF_MAX_SCOPE_PIDS - 1;
+				evicted = true;
 			}
 			ntbl->entries[cnt].tgid = req.tgid;
 			ntbl->entries[cnt].uid = req.uid;
@@ -3615,7 +3623,7 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 		up_write(&g_df_sem);
 		if (otbl)
 			kfree_rcu(otbl, rcu);
-		df_zap_vvar_scoped_tasks();
+		df_zap_vvar_scoped_tasks(evicted);
 		return 0;
 	}
 
@@ -3656,11 +3664,14 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 
 	case DF_CMD_SET_V4_OPTS: {
 		struct df_cmd_v4_opts req;
+		u32 old_opts;
 		if (!arg || copy_from_user(&req, arg, sizeof(req)))
 			return -EFAULT;
-		WRITE_ONCE(g_v4_opts, req.flags);
-		if (req.flags & DF_V4_OPT_ISOLATED_SCOPE)
-			df_zap_vvar_scoped_tasks();
+		old_opts = xchg(&g_v4_opts, req.flags);
+		if ((old_opts ^ req.flags) & DF_V4_OPT_ISOLATED_SCOPE)
+			df_zap_vvar_scoped_tasks(!(req.flags & DF_V4_OPT_ISOLATED_SCOPE));
+		else if (req.flags & DF_V4_OPT_ISOLATED_SCOPE)
+			df_zap_vvar_scoped_tasks(false);
 		return 0;
 	}
 
