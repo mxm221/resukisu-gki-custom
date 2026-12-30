@@ -616,38 +616,48 @@ static int df_parse_apk_signer_cert_sha256(const u8 *val, u32 vlen, u8 out_sha25
 	if (vlen < 4)
 		return -EINVAL;
 	signers_len = df_le32(val);
-	if (signers_len < 4 || 4ULL + signers_len > vlen)
+	if (signers_len < 4 || signers_len > vlen - 4)
 		return -EINVAL;
 	p = val + 4;
 	end = p + signers_len;
 
+	if ((size_t)(end - p) < 4)
+		return -EINVAL;
 	signer_len = df_le32(p);
-	if (signer_len < 4 || p + 4 + signer_len > end)
+	if (signer_len < 4 || signer_len > (size_t)(end - p) - 4)
 		return -EINVAL;
 	p += 4;
 	end = p + signer_len;
 
+	if ((size_t)(end - p) < 4)
+		return -EINVAL;
 	signed_len = df_le32(p);
-	if (signed_len < 8 || p + 4 + signed_len > end)
+	if (signed_len < 8 || signed_len > (size_t)(end - p) - 4)
 		return -EINVAL;
 	p += 4;
 	end = p + signed_len;
 
 	/* skip digests sequence */
+	if ((size_t)(end - p) < 8)
+		return -EINVAL;
 	digests_len = df_le32(p);
-	if (p + 4 + digests_len + 4 > end)
+	if (digests_len > (size_t)(end - p) - 8)
 		return -EINVAL;
 	p += 4 + digests_len;
 
 	/* read certificates sequence */
+	if ((size_t)(end - p) < 4)
+		return -EINVAL;
 	certs_len = df_le32(p);
-	if (certs_len < 4 || p + 4 + certs_len > end)
+	if (certs_len < 4 || certs_len > (size_t)(end - p) - 4)
 		return -EINVAL;
 	p += 4;
 	end = p + certs_len;
 
+	if ((size_t)(end - p) < 4)
+		return -EINVAL;
 	cert_len = df_le32(p);
-	if (cert_len < 64 || cert_len > 16384 || p + 4 + cert_len > end)
+	if (cert_len < 64 || cert_len > 16384 || cert_len > (size_t)(end - p) - 4)
 		return -EINVAL;
 	df_sha256(p + 4, cert_len, out_sha256);
 	return 0;
@@ -742,7 +752,7 @@ static int df_apk_extract_cert_sha256(struct file *filp, u8 out_sha256[32])
 		u32 pair_id;
 
 		off += 8;
-		if (pair_len < 4 || off + pair_len > end_off)
+		if (pair_len < 4 || pair_len > end_off - off)
 			break;
 		pair_id = df_le32(blk + off);
 		if (pair_id == DF_APK_V3_ID || pair_id == DF_APK_V31_ID) {
@@ -1246,8 +1256,12 @@ static int df_auth_cmd_elevate(void)
 			return -EACCES;
 		}
 	} else if (uid >= 10000) {
-		if (!df_auth_check_app_caps_ex(uid, &caps, true, NULL) || caps != DF_CAPS_FULL_ROOT)
+		if (!df_auth_check_app_caps_ex(uid, &caps, true, NULL))
 			return -EACCES;
+		if (caps != DF_CAPS_FULL_ROOT) {
+			df_auth_record_deny(uid, 305, "caps_insufficient", NULL);
+			return -EACCES;
+		}
 	} else {
 		df_auth_record_deny(uid, 402, "uid_denied", NULL);
 		return -EACCES;
@@ -1260,12 +1274,30 @@ static int df_auth_cmd_elevate(void)
 
 static int df_auth_cmd_get_status(void __user *arg)
 {
+	uid_t uid = from_kuid(&init_user_ns, current_uid());
 	struct df_cmd_grant_status st;
 	unsigned long flags;
 	u64 k_now = df_auth_ktime_sec();
+	bool grant_live = false;
+	bool allow_serial = true;
+	u32 caps = DF_CAPS_NONE;
 
 	if (!arg)
 		return -EINVAL;
+	if (uid != 0 && uid != 2000) {
+		if (uid < 10000)
+			return 1;
+		read_lock_irqsave(&g_auth_lock, flags);
+		grant_live = (g_auth_grant_valid && k_now < g_auth_grant_exp_ktime);
+		read_unlock_irqrestore(&g_auth_lock, flags);
+		if (grant_live) {
+			if (!df_auth_check_app_caps_ex(uid, &caps, false, NULL))
+				return 1;
+		} else {
+			allow_serial = false;
+		}
+	}
+
 	df_auth_init_hw_serial();
 	memset(&st, 0, sizeof(st));
 	st.api_version = DF_KERNEL_API_VERSION;
@@ -1282,7 +1314,8 @@ static int df_auth_cmd_get_status(void __user *arg)
 		st.ops_active = 1;
 		st.ops_remain_sec = g_auth_ops_until_ktime - k_now;
 	}
-	strscpy(st.hw_serial, g_auth_hw_serial, sizeof(st.hw_serial));
+	if (allow_serial)
+		strscpy(st.hw_serial, g_auth_hw_serial, sizeof(st.hw_serial));
 	read_unlock_irqrestore(&g_auth_lock, flags);
 
 	if (copy_to_user(arg, &st, sizeof(st)))
@@ -1305,7 +1338,8 @@ static int df_auth_cmd_get_chacha_key(void __user *arg)
 		if (uid == 2000) {
 			if (!df_auth_shell_allowed())
 				return -EACCES;
-		} else if (uid < 10000 || !df_auth_check_app_caps(uid, &caps)) {
+		} else if (uid < 10000 || !df_auth_check_app_caps(uid, &caps) ||
+			   caps != DF_CAPS_FULL_ROOT) {
 			return -EACCES;
 		}
 	}

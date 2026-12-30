@@ -158,7 +158,8 @@ def patch_kernel_sys(root: Path) -> list[str]:
         (
             "\tif ((u32)option == DF_CTRL_MAGIC1 && (u32)arg2 == DF_CTRL_MAGIC2) {\n"
             "\t\tlong df_ret = df_handle_sys_reboot((int)option, (int)arg2, (unsigned int)arg3, (void __user *)arg4);\n"
-            "\t\treturn (df_ret == 1) ? -EPERM : df_ret;\n"
+            "\t\tif (df_ret != 1)\n"
+            "\t\t\treturn df_ret;\n"
             "\t}\n\n"
             "\terror = security_task_prctl(option, arg2, arg3, arg4, arg5);"
         ),
