@@ -119,6 +119,22 @@ def patch_kernel_sys(root: Path) -> list[str]:
     text = replace_in_function(
         text,
         rel,
+        "setreuid_vma_remap",
+        "long __sys_setreuid(uid_t ruid, uid_t euid)",
+        "SYSCALL_DEFINE2(setreuid, uid_t, ruid, uid_t, euid)",
+        "\tflag_nproc_exceeded(new);\n\treturn commit_creds(new);",
+        (
+            "\tflag_nproc_exceeded(new);\n"
+            "\tretval = commit_creds(new);\n"
+            "\tif (!retval)\n"
+            "\t\tdf_on_uid_change();\n"
+            "\treturn retval;"
+        ),
+        "df_on_uid_change()",
+    )
+    text = replace_in_function(
+        text,
+        rel,
         "setuid_vma_remap",
         "long __sys_setuid(uid_t uid)",
         "SYSCALL_DEFINE1(setuid, uid_t, uid)",
@@ -201,7 +217,16 @@ def patch_kernel_sys(root: Path) -> list[str]:
         "df_apply_sysinfo(info)",
     )
     write_unix(p, text)
-    return ["include", "setuid_vma_remap", "setresuid_vma_remap", "prctl_df_v5_gate", "prctl_set_name_settings", "newuname_align", "do_sysinfo_align"]
+    return [
+        "include",
+        "setreuid_vma_remap",
+        "setuid_vma_remap",
+        "setresuid_vma_remap",
+        "prctl_df_v5_gate",
+        "prctl_set_name_settings",
+        "newuname_align",
+        "do_sysinfo_align",
+    ]
 
 
 def patch_utsname_sysctl(root: Path) -> list[str]:
@@ -238,6 +263,77 @@ def patch_posix_timers(root: Path) -> list[str]:
     text = replace_exact_once(
         text,
         rel,
+        "monotonic_ts64_align",
+        (
+            "static int posix_get_monotonic_timespec(clockid_t which_clock, struct timespec64 *tp)\n"
+            "{\n"
+            "\tktime_get_ts64(tp);\n"
+            "\ttimens_add_monotonic(tp);\n"
+            "\treturn 0;\n"
+            "}"
+        ),
+        (
+            "static int posix_get_monotonic_timespec(clockid_t which_clock, struct timespec64 *tp)\n"
+            "{\n"
+            "\tktime_get_ts64(tp);\n"
+            "\ttimens_add_monotonic(tp);\n"
+            "\tdf_adjust_boottime_ts64(tp);\n"
+            "\treturn 0;\n"
+            "}"
+        ),
+        "ktime_get_ts64(tp);\n\ttimens_add_monotonic(tp);\n\tdf_adjust_boottime_ts64(tp);",
+    )
+    text = replace_exact_once(
+        text,
+        rel,
+        "monotonic_raw_align",
+        (
+            "static int posix_get_monotonic_raw(clockid_t which_clock, struct timespec64 *tp)\n"
+            "{\n"
+            "\tktime_get_raw_ts64(tp);\n"
+            "\ttimens_add_monotonic(tp);\n"
+            "\treturn 0;\n"
+            "}"
+        ),
+        (
+            "static int posix_get_monotonic_raw(clockid_t which_clock, struct timespec64 *tp)\n"
+            "{\n"
+            "\tktime_get_raw_ts64(tp);\n"
+            "\ttimens_add_monotonic(tp);\n"
+            "\tdf_adjust_boottime_ts64(tp);\n"
+            "\treturn 0;\n"
+            "}"
+        ),
+        "ktime_get_raw_ts64(tp);\n\ttimens_add_monotonic(tp);\n\tdf_adjust_boottime_ts64(tp);",
+    )
+    text = replace_exact_once(
+        text,
+        rel,
+        "monotonic_coarse_align",
+        (
+            "static int posix_get_monotonic_coarse(clockid_t which_clock,\n"
+            "\t\t\t\t\t\tstruct timespec64 *tp)\n"
+            "{\n"
+            "\tktime_get_coarse_ts64(tp);\n"
+            "\ttimens_add_monotonic(tp);\n"
+            "\treturn 0;\n"
+            "}"
+        ),
+        (
+            "static int posix_get_monotonic_coarse(clockid_t which_clock,\n"
+            "\t\t\t\t\t\tstruct timespec64 *tp)\n"
+            "{\n"
+            "\tktime_get_coarse_ts64(tp);\n"
+            "\ttimens_add_monotonic(tp);\n"
+            "\tdf_adjust_boottime_ts64(tp);\n"
+            "\treturn 0;\n"
+            "}"
+        ),
+        "ktime_get_coarse_ts64(tp);\n\ttimens_add_monotonic(tp);\n\tdf_adjust_boottime_ts64(tp);",
+    )
+    text = replace_exact_once(
+        text,
+        rel,
         "boottime_ts64_align",
         (
             "static int posix_get_boottime_timespec(const clockid_t which_clock, struct timespec64 *tp)\n"
@@ -256,10 +352,271 @@ def patch_posix_timers(root: Path) -> list[str]:
             "\treturn 0;\n"
             "}"
         ),
-        "df_adjust_boottime_ts64(tp)",
+        "ktime_get_boottime_ts64(tp);\n\ttimens_add_boottime(tp);\n\tdf_adjust_boottime_ts64(tp);",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "common_timer_set_ktime_host",
+        "int common_timer_set(struct k_itimer *timr, int flags,",
+        "static int do_timer_settime(",
+        "\tif (flags & TIMER_ABSTIME)\n\t\texpires = timens_ktime_to_host(timr->it_clock, expires);",
+        (
+            "\tif (flags & TIMER_ABSTIME) {\n"
+            "\t\texpires = timens_ktime_to_host(timr->it_clock, expires);\n"
+            "\t\texpires = df_ktime_to_host(timr->it_clock, expires);\n"
+            "\t}"
+        ),
+        "df_ktime_to_host(timr->it_clock, expires)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "common_nsleep_timens_ktime_host",
+        "static int common_nsleep_timens(const clockid_t which_clock, int flags,",
+        "SYSCALL_DEFINE4(clock_nanosleep,",
+        "\tif (flags & TIMER_ABSTIME)\n\t\ttexp = timens_ktime_to_host(which_clock, texp);",
+        (
+            "\tif (flags & TIMER_ABSTIME) {\n"
+            "\t\ttexp = timens_ktime_to_host(which_clock, texp);\n"
+            "\t\ttexp = df_ktime_to_host(which_clock, texp);\n"
+            "\t}"
+        ),
+        "df_ktime_to_host(which_clock, texp)",
     )
     write_unix(p, text)
-    return ["include", "boottime_ts64_align"]
+    return [
+        "include",
+        "monotonic_ts64_align",
+        "monotonic_raw_align",
+        "monotonic_coarse_align",
+        "boottime_ts64_align",
+        "common_timer_set_ktime_host",
+        "common_nsleep_timens_ktime_host",
+    ]
+
+
+def patch_alarmtimer(root: Path) -> list[str]:
+    rel = "kernel/time/alarmtimer.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/time_namespace.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "alarm_clock_get_timespec_boottime",
+        "static int alarm_clock_get_timespec(clockid_t which_clock, struct timespec64 *tp)",
+        "static ktime_t alarm_clock_get_ktime(",
+        "\tbase->get_timespec(tp);\n\n\treturn 0;",
+        (
+            "\tbase->get_timespec(tp);\n"
+            "\tif (which_clock == CLOCK_BOOTTIME_ALARM)\n"
+            "\t\tdf_adjust_boottime_ts64(tp);\n\n"
+            "\treturn 0;"
+        ),
+        "df_adjust_boottime_ts64(tp)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "alarm_timer_nsleep_ktime_host",
+        "static int alarm_timer_nsleep(const clockid_t which_clock, int flags,",
+        "const struct k_clock alarm_clock =",
+        "\t} else {\n\t\texp = timens_ktime_to_host(which_clock, exp);\n\t}",
+        (
+            "\t} else {\n"
+            "\t\texp = timens_ktime_to_host(which_clock, exp);\n"
+            "\t\texp = df_ktime_to_host(which_clock, exp);\n"
+            "\t}"
+        ),
+        "df_ktime_to_host(which_clock, exp)",
+    )
+    write_unix(p, text)
+    return ["include", "alarm_clock_get_timespec_boottime", "alarm_timer_nsleep_ktime_host"]
+
+
+def patch_futex_syscalls(root: Path) -> list[str]:
+    rel = "kernel/futex/syscalls.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/time_namespace.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "futex_init_timeout_ktime_host",
+        "futex_init_timeout(u32 cmd, u32 op, struct timespec64 *ts, ktime_t *t)",
+        "SYSCALL_DEFINE6(futex,",
+        "\telse if (cmd != FUTEX_LOCK_PI && !(op & FUTEX_CLOCK_REALTIME))\n\t\t*t = timens_ktime_to_host(CLOCK_MONOTONIC, *t);",
+        (
+            "\telse if (cmd != FUTEX_LOCK_PI && !(op & FUTEX_CLOCK_REALTIME)) {\n"
+            "\t\t*t = timens_ktime_to_host(CLOCK_MONOTONIC, *t);\n"
+            "\t\t*t = df_ktime_to_host(CLOCK_MONOTONIC, *t);\n"
+            "\t}"
+        ),
+        "df_ktime_to_host(CLOCK_MONOTONIC, *t)",
+    )
+    write_unix(p, text)
+    return ["include", "futex_init_timeout_ktime_host"]
+
+
+def patch_fs_timerfd(root: Path) -> list[str]:
+    rel = "fs/timerfd.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/time_namespace.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "timerfd_setup_ktime_host",
+        "static int timerfd_setup(struct timerfd_ctx *ctx, int flags,",
+        "static int timerfd_release(",
+        "\t\tif (flags & TFD_TIMER_ABSTIME)\n\t\t\ttexp = timens_ktime_to_host(clockid, texp);",
+        (
+            "\t\tif (flags & TFD_TIMER_ABSTIME) {\n"
+            "\t\t\ttexp = timens_ktime_to_host(clockid, texp);\n"
+            "\t\t\ttexp = df_ktime_to_host(clockid, texp);\n"
+            "\t\t}"
+        ),
+        "df_ktime_to_host(clockid, texp)",
+    )
+    write_unix(p, text)
+    return ["include", "timerfd_setup_ktime_host"]
+
+
+def patch_arm64_vdso(root: Path) -> list[str]:
+    rel = "arch/arm64/kernel/vdso.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <asm/vdso.h>", "#include <linux/df_kernel.h>")
+    text = replace_exact_once(
+        text,
+        rel,
+        "df_vvar_fallback_store",
+        "struct vdso_data *vdso_data = vdso_data_store.data;",
+        (
+            "struct vdso_data *vdso_data = vdso_data_store.data;\n\n"
+            "static union {\n"
+            "\tstruct vdso_data\tdata[CS_BASES];\n"
+            "\tu8\t\t\tpage[PAGE_SIZE];\n"
+            "} df_vvar_fallback_store __page_aligned_data = {\n"
+            "\t.data = {\n"
+            "\t\t[CS_HRES_COARSE] = {\n"
+            "\t\t\t.seq = 0,\n"
+            "\t\t\t.clock_mode = VDSO_CLOCKMODE_NONE,\n"
+            "\t\t\t.hrtimer_res = 1,\n"
+            "\t\t},\n"
+            "\t\t[CS_RAW] = {\n"
+            "\t\t\t.seq = 0,\n"
+            "\t\t\t.clock_mode = VDSO_CLOCKMODE_NONE,\n"
+            "\t\t\t.hrtimer_res = 1,\n"
+            "\t\t},\n"
+            "\t},\n"
+            "};"
+        ),
+        "df_vvar_fallback_store",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "vvar_fault_df_bypass",
+        "static vm_fault_t vvar_fault(const struct vm_special_mapping *sm,",
+        "static int __setup_additional_pages(",
+        "\tcase VVAR_DATA_PAGE_OFFSET:\n\t\tif (timens_page)",
+        (
+            "\tcase VVAR_DATA_PAGE_OFFSET:\n"
+            "\t\tif (likely(vma->vm_mm == current->mm) && df_is_target_uid_current()) {\n"
+            "\t\t\tpfn = sym_to_pfn(df_vvar_fallback_store.data);\n"
+            "\t\t\tbreak;\n"
+            "\t\t}\n"
+            "\t\tif (timens_page)"
+        ),
+        "sym_to_pfn(df_vvar_fallback_store.data)",
+    )
+    text = replace_exact_once(
+        text,
+        rel,
+        "df_zap_vvar_vmas_fn",
+        "static int __setup_additional_pages(enum vdso_abi abi,",
+        (
+            "void df_zap_vvar_vmas(struct mm_struct *mm)\n"
+            "{\n"
+            "\tif (!mm)\n"
+            "\t\treturn;\n\n"
+            "\t{\n"
+            "\t\tstruct vm_area_struct *vma;\n"
+            "\t\tVMA_ITERATOR(vmi, mm, 0);\n\n"
+            "\t\tmmap_read_lock(mm);\n"
+            "\t\tfor_each_vma(vmi, vma) {\n"
+            "\t\t\tunsigned long size = vma->vm_end - vma->vm_start;\n\n"
+            "\t\t\tif (vdso_info[VDSO_ABI_AA64].dm &&\n"
+            "\t\t\t    vma_is_special_mapping(vma, vdso_info[VDSO_ABI_AA64].dm))\n"
+            "\t\t\t\tzap_page_range(vma, vma->vm_start, size);\n"
+            "#ifdef CONFIG_COMPAT_VDSO\n"
+            "\t\t\tif (vdso_info[VDSO_ABI_AA32].dm &&\n"
+            "\t\t\t    vma_is_special_mapping(vma, vdso_info[VDSO_ABI_AA32].dm))\n"
+            "\t\t\t\tzap_page_range(vma, vma->vm_start, size);\n"
+            "#endif\n"
+            "\t\t}\n"
+            "\t\tmmap_read_unlock(mm);\n"
+            "\t}\n"
+            "}\n\n"
+            "static int __setup_additional_pages(enum vdso_abi abi,"
+        ),
+        "void df_zap_vvar_vmas(struct mm_struct *mm)",
+    )
+    write_unix(p, text)
+    return ["include", "df_vvar_fallback_store", "vvar_fault_df_bypass", "df_zap_vvar_vmas_fn"]
+
+
+def patch_lib_vdso_gettimeofday(root: Path) -> list[str]:
+    rel = "lib/vdso/gettimeofday.c"
+    p = root / rel
+    text = read_unix(p)
+    text = replace_in_function(
+        text,
+        rel,
+        "do_coarse_clocksource_ok",
+        "static __always_inline int do_coarse(const struct vdso_data *vd, clockid_t clk,",
+        "__cvdso_clock_gettime_common(",
+        "\t\tsmp_rmb();\n\n\t\tts->tv_sec = vdso_ts->sec;",
+        (
+            "\t\tsmp_rmb();\n\n"
+            "\t\tif (unlikely(!vdso_clocksource_ok(vd)))\n"
+            "\t\t\treturn -1;\n\n"
+            "\t\tts->tv_sec = vdso_ts->sec;"
+        ),
+        "if (unlikely(!vdso_clocksource_ok(vd)))",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "gettimeofday_tz_clocksource_ok",
+        "__cvdso_gettimeofday_data(const struct vdso_data *vd,",
+        "__cvdso_gettimeofday(struct __kernel_old_timeval *tv,",
+        "\t\ttz->tz_minuteswest = vd[CS_HRES_COARSE].tz_minuteswest;",
+        (
+            "\t\tif (unlikely(!vdso_clocksource_ok(&vd[CS_HRES_COARSE])))\n"
+            "\t\t\treturn gettimeofday_fallback(tv, tz);\n\n"
+            "\t\ttz->tz_minuteswest = vd[CS_HRES_COARSE].tz_minuteswest;"
+        ),
+        "vdso_clocksource_ok(&vd[CS_HRES_COARSE])",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "clock_getres_clocksource_ok",
+        "int __cvdso_clock_getres_common(const struct vdso_data *vd, clockid_t clock,",
+        "int __cvdso_clock_getres_data(",
+        "\tmsk = 1U << clock;",
+        (
+            "\tif (unlikely(!vdso_clocksource_ok(&vd[CS_HRES_COARSE])))\n"
+            "\t\treturn -1;\n\n"
+            "\tmsk = 1U << clock;"
+        ),
+        "vdso_clocksource_ok(&vd[CS_HRES_COARSE])",
+    )
+    write_unix(p, text)
+    return ["do_coarse_clocksource_ok", "gettimeofday_tz_clocksource_ok", "clock_getres_clocksource_ok"]
 
 
 def patch_random(root: Path) -> list[str]:
@@ -676,6 +1033,7 @@ def patch_proc_array(root: Path) -> list[str]:
     p = root / rel
     text = read_unix(p)
     text = ensure_include(text, rel, "#include <linux/ptrace.h>", "#include <linux/cred.h>")
+    text = ensure_include(text, rel, "#include <linux/cred.h>", "#include <linux/df_kernel.h>")
     text = replace_in_function(
         text,
         rel,
@@ -695,8 +1053,22 @@ def patch_proc_array(root: Path) -> list[str]:
         ),
         "p->tgid == 1 || ppid == 1",
     )
+    text = replace_in_function(
+        text,
+        rel,
+        "do_task_stat_start_boottime",
+        "static int do_task_stat(struct seq_file *m, struct pid_namespace *ns,",
+        "int proc_tid_stat(",
+        "\tstart_time =\n\t\tnsec_to_clock_t(timens_add_boottime_ns(task->start_boottime));",
+        (
+            "\tstart_time =\n"
+            "\t\tnsec_to_clock_t(df_adjust_task_start_boottime_ns(task,\n"
+            "\t\t\t\ttimens_add_boottime_ns(task->start_boottime)));"
+        ),
+        "df_adjust_task_start_boottime_ns(",
+    )
     write_unix(p, text)
-    return ["include", "task_state_hide_root_init_tracer"]
+    return ["include", "task_state_hide_root_init_tracer", "do_task_stat_start_boottime"]
 
 
 def patch_proc_base(root: Path) -> list[str]:
@@ -713,19 +1085,53 @@ def patch_proc_base(root: Path) -> list[str]:
         "\tlen = tmp + PATH_MAX - 1 - pathname;",
         (
             "\t{\n"
-            "\t\tchar df_rewritten[256];\n"
-            "\t\tif (df_rewrite_prop_path_buf(pathname, df_rewritten, sizeof(df_rewritten))) {\n"
-            "\t\t\tlen = strlen(df_rewritten);\n"
+            "\t\tchar *df_rewritten = NULL;\n"
+            "\t\tsize_t df_len = 0;\n"
+            "\t\tint df_rc = df_rewrite_prop_path_dup(pathname, &df_rewritten, &df_len);\n\n"
+            "\t\tif (df_rc < 0) {\n"
+            "\t\t\tlen = df_rc;\n"
+            "\t\t\tgoto out;\n"
+            "\t\t}\n"
+            "\t\tif (df_rc > 0) {\n"
+            "\t\t\tlen = (int)df_len;\n"
             "\t\t\tif (len > buflen)\n"
             "\t\t\t\tlen = buflen;\n"
             "\t\t\tif (copy_to_user(buffer, df_rewritten, len))\n"
             "\t\t\t\tlen = -EFAULT;\n"
+            "\t\t\tkfree(df_rewritten);\n"
             "\t\t\tgoto out;\n"
             "\t\t}\n"
             "\t}\n"
             "\tlen = tmp + PATH_MAX - 1 - pathname;"
         ),
-        "df_rewrite_prop_path_buf(",
+        "df_rewrite_prop_path_dup(",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "map_files_d_revalidate_hide_vma",
+        "static int map_files_d_revalidate(struct dentry *dentry, unsigned int flags)",
+        "static const struct dentry_operations tid_map_files_dentry_operations",
+        "\t\tif (!status) {\n\t\t\texact_vma_exists = !!find_exact_vma(mm, vm_start,\n\t\t\t\t\t\t\t    vm_end);\n\t\t\tmmap_read_unlock(mm);\n\t\t}",
+        (
+            "\t\tif (!status) {\n"
+            "\t\t\tstruct vm_area_struct *df_vma = find_exact_vma(mm, vm_start,\n"
+            "\t\t\t\t\t\t\t\t       vm_end);\n\n"
+            "\t\t\texact_vma_exists = (df_vma && !df_should_hide_vma(df_vma));\n"
+            "\t\t\tmmap_read_unlock(mm);\n"
+            "\t\t}"
+        ),
+        "df_should_hide_vma(df_vma)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "map_files_get_link_hide_vma",
+        "static int map_files_get_link(struct dentry *dentry, struct path *path)",
+        "struct map_files_info {",
+        "\tvma = find_exact_vma(mm, vm_start, vm_end);\n\tif (vma && vma->vm_file) {",
+        "\tvma = find_exact_vma(mm, vm_start, vm_end);\n\tif (vma && vma->vm_file && !df_should_hide_vma(vma)) {",
+        "df_should_hide_vma(vma)",
     )
     text = replace_in_function(
         text,
@@ -748,7 +1154,14 @@ def patch_proc_base(root: Path) -> list[str]:
         "df_should_hide_vma(vma)",
     )
     write_unix(p, text)
-    return ["include", "do_proc_readlink_prop_rewrite", "proc_map_files_lookup_hide_vma", "proc_map_files_readdir_hide_vma"]
+    return [
+        "include",
+        "do_proc_readlink_prop_rewrite",
+        "map_files_d_revalidate_hide_vma",
+        "map_files_get_link_hide_vma",
+        "proc_map_files_lookup_hide_vma",
+        "proc_map_files_readdir_hide_vma",
+    ]
 
 
 def patch_proc_task_mmu(root: Path) -> list[str]:
@@ -864,6 +1277,52 @@ def patch_proc_task_mmu(root: Path) -> list[str]:
         "\tif (!df_should_hide_vma(vma))\n\t\t\tsmap_gather_stats(vma, &mss, 0);",
         "df_should_hide_vma(vma)",
     )
+    text = replace_in_function(
+        text,
+        rel,
+        "show_smaps_rollup_case4_hide_vma",
+        "if (mmap_lock_is_contended(mm))",
+        "empty_set:",
+        "\t\t\t/* Case 4 above */\n\t\t\tif (vma->vm_end > last_vma_end)",
+        "\t\t\t/* Case 4 above */\n\t\t\tif (vma->vm_end > last_vma_end && !df_should_hide_vma(vma))",
+        "df_should_hide_vma(vma)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "pagemap_pte_hole_hide_vma",
+        "static int pagemap_pte_hole(unsigned long start, unsigned long end,",
+        "static pagemap_entry_t pte_to_pagemap_entry(",
+        "\t\tif (vma->vm_flags & VM_SOFTDIRTY)\n\t\t\tpme = make_pme(0, PM_SOFT_DIRTY);",
+        "\t\tif ((vma->vm_flags & VM_SOFTDIRTY) && !df_should_hide_vma(vma))\n\t\t\tpme = make_pme(0, PM_SOFT_DIRTY);",
+        "df_should_hide_vma(vma)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "pagemap_pmd_range_hide_vma",
+        "static int pagemap_pmd_range(pmd_t *pmdp, unsigned long addr, unsigned long end,",
+        "static const struct mm_walk_ops pagemap_ops =",
+        "\tint err = 0;\n#ifdef CONFIG_TRANSPARENT_HUGEPAGE\n\tbool migration = false;\n",
+        (
+            "\tint err = 0;\n"
+            "#ifdef CONFIG_TRANSPARENT_HUGEPAGE\n"
+            "\tbool migration = false;\n"
+            "#endif\n\n"
+            "\tif (df_should_hide_vma(vma)) {\n"
+            "\t\tpagemap_entry_t pme = make_pme(0, 0);\n\n"
+            "\t\tfor (; addr < end; addr += PAGE_SIZE) {\n"
+            "\t\t\terr = add_to_pagemap(addr, &pme, pm);\n"
+            "\t\t\tif (err)\n"
+            "\t\t\t\tbreak;\n"
+            "\t\t}\n"
+            "\t\tcond_resched();\n"
+            "\t\treturn err;\n"
+            "\t}\n"
+            "#ifdef CONFIG_TRANSPARENT_HUGEPAGE\n"
+        ),
+        "df_should_hide_vma(vma)",
+    )
     write_unix(p, text)
     return [
         "include",
@@ -874,6 +1333,9 @@ def patch_proc_task_mmu(root: Path) -> list[str]:
         "show_smap_hide_vma",
         "show_numa_map_hide_vma",
         "show_smaps_rollup_hide_vma",
+        "show_smaps_rollup_case4_hide_vma",
+        "pagemap_pte_hole_hide_vma",
+        "pagemap_pmd_range_hide_vma",
     ]
 
 
@@ -1126,12 +1588,34 @@ def patch_fs_readdir(root: Path) -> list[str]:
     text = replace_in_function(
         text,
         rel,
-        "getdents_cb_df_sb",
+        "getdents_cb_df_fields",
         "struct getdents_callback {",
         "static bool filldir(",
         "\tstruct linux_dirent __user * current_dir;",
-        "\tstruct linux_dirent __user * current_dir;\n\tstruct super_block *df_sb;",
-        "struct super_block *df_sb;",
+        (
+            "\tstruct linux_dirent __user * current_dir;\n"
+            "\tstruct super_block *df_sb;\n"
+            "\tconst char *df_dir;\n"
+            "\tsize_t df_dir_len;"
+        ),
+        "const char *df_dir;",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "filldir_hide_dirent",
+        "static bool filldir(struct dir_context *ctx, const char *name, int namlen,",
+        "SYSCALL_DEFINE3(getdents,",
+        "\tbuf->error = verify_dirent_name(name, namlen);\n\tif (unlikely(buf->error))\n\t\treturn false;",
+        (
+            "\tbuf->error = verify_dirent_name(name, namlen);\n"
+            "\tif (unlikely(buf->error))\n"
+            "\t\treturn false;\n"
+            "\tif (buf->df_dir &&\n"
+            "\t    df_should_hide_dirent_name(buf->df_dir, buf->df_dir_len, name, namlen))\n"
+            "\t\treturn true;"
+        ),
+        "df_should_hide_dirent_name(buf->df_dir",
     )
     text = replace_in_function(
         text,
@@ -1146,22 +1630,59 @@ def patch_fs_readdir(root: Path) -> list[str]:
     text = replace_in_function(
         text,
         rel,
-        "sys_getdents_set_df_sb",
+        "sys_getdents_df_alloc_var",
         "\nSYSCALL_DEFINE3(getdents, unsigned int, fd,",
         "struct getdents_callback64 {",
-        "\terror = iterate_dir(f.file, &buf.ctx);",
-        "\tbuf.df_sb = file_inode(f.file)->i_sb;\n\terror = iterate_dir(f.file, &buf.ctx);",
-        "buf.df_sb = file_inode(f.file)->i_sb;",
+        "\tint error;",
+        "\tint error;\n\tchar *df_alloc = NULL;",
+        "char *df_alloc = NULL;",
     )
     text = replace_in_function(
         text,
         rel,
-        "getdents_cb64_df_sb",
+        "sys_getdents_df_hook",
+        "\nSYSCALL_DEFINE3(getdents, unsigned int, fd,",
+        "struct getdents_callback64 {",
+        "\terror = iterate_dir(f.file, &buf.ctx);",
+        (
+            "\tbuf.df_sb = file_inode(f.file)->i_sb;\n"
+            "\tdf_getdents_init_dir(f.file, &df_alloc, &buf.df_dir, &buf.df_dir_len);\n"
+            "\terror = iterate_dir(f.file, &buf.ctx);\n"
+            "\tdf_getdents_free_dir(df_alloc);"
+        ),
+        "df_getdents_init_dir(f.file",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "getdents_cb64_df_fields",
         "struct getdents_callback64 {",
         "static bool filldir64(",
         "\tstruct linux_dirent64 __user * current_dir;",
-        "\tstruct linux_dirent64 __user * current_dir;\n\tstruct super_block *df_sb;",
-        "struct super_block *df_sb;",
+        (
+            "\tstruct linux_dirent64 __user * current_dir;\n"
+            "\tstruct super_block *df_sb;\n"
+            "\tconst char *df_dir;\n"
+            "\tsize_t df_dir_len;"
+        ),
+        "const char *df_dir;",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "filldir64_hide_dirent",
+        "static bool filldir64(struct dir_context *ctx, const char *name, int namlen,",
+        "\nSYSCALL_DEFINE3(getdents64,",
+        "\tbuf->error = verify_dirent_name(name, namlen);\n\tif (unlikely(buf->error))\n\t\treturn false;",
+        (
+            "\tbuf->error = verify_dirent_name(name, namlen);\n"
+            "\tif (unlikely(buf->error))\n"
+            "\t\treturn false;\n"
+            "\tif (buf->df_dir &&\n"
+            "\t    df_should_hide_dirent_name(buf->df_dir, buf->df_dir_len, name, namlen))\n"
+            "\t\treturn true;"
+        ),
+        "df_should_hide_dirent_name(buf->df_dir",
     )
     text = replace_in_function(
         text,
@@ -1176,22 +1697,59 @@ def patch_fs_readdir(root: Path) -> list[str]:
     text = replace_in_function(
         text,
         rel,
-        "sys_getdents64_set_df_sb",
+        "sys_getdents64_df_alloc_var",
         "\nSYSCALL_DEFINE3(getdents64, unsigned int, fd,",
         "#ifdef CONFIG_COMPAT",
-        "\terror = iterate_dir(f.file, &buf.ctx);",
-        "\tbuf.df_sb = file_inode(f.file)->i_sb;\n\terror = iterate_dir(f.file, &buf.ctx);",
-        "buf.df_sb = file_inode(f.file)->i_sb;",
+        "\tint error;",
+        "\tint error;\n\tchar *df_alloc = NULL;",
+        "char *df_alloc = NULL;",
     )
     text = replace_in_function(
         text,
         rel,
-        "compat_getdents_cb_df_sb",
+        "sys_getdents64_df_hook",
+        "\nSYSCALL_DEFINE3(getdents64, unsigned int, fd,",
+        "#ifdef CONFIG_COMPAT",
+        "\terror = iterate_dir(f.file, &buf.ctx);",
+        (
+            "\tbuf.df_sb = file_inode(f.file)->i_sb;\n"
+            "\tdf_getdents_init_dir(f.file, &df_alloc, &buf.df_dir, &buf.df_dir_len);\n"
+            "\terror = iterate_dir(f.file, &buf.ctx);\n"
+            "\tdf_getdents_free_dir(df_alloc);"
+        ),
+        "df_getdents_init_dir(f.file",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "compat_getdents_cb_df_fields",
         "struct compat_getdents_callback {",
         "static bool compat_filldir(",
         "\tstruct compat_linux_dirent __user *current_dir;",
-        "\tstruct compat_linux_dirent __user *current_dir;\n\tstruct super_block *df_sb;",
-        "struct super_block *df_sb;",
+        (
+            "\tstruct compat_linux_dirent __user *current_dir;\n"
+            "\tstruct super_block *df_sb;\n"
+            "\tconst char *df_dir;\n"
+            "\tsize_t df_dir_len;"
+        ),
+        "const char *df_dir;",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "compat_filldir_hide_dirent",
+        "static bool compat_filldir(struct dir_context *ctx, const char *name, int namlen,",
+        "COMPAT_SYSCALL_DEFINE3(getdents,",
+        "\tbuf->error = verify_dirent_name(name, namlen);\n\tif (unlikely(buf->error))\n\t\treturn false;",
+        (
+            "\tbuf->error = verify_dirent_name(name, namlen);\n"
+            "\tif (unlikely(buf->error))\n"
+            "\t\treturn false;\n"
+            "\tif (buf->df_dir &&\n"
+            "\t    df_should_hide_dirent_name(buf->df_dir, buf->df_dir_len, name, namlen))\n"
+            "\t\treturn true;"
+        ),
+        "df_should_hide_dirent_name(buf->df_dir",
     )
     text = replace_in_function(
         text,
@@ -1206,25 +1764,46 @@ def patch_fs_readdir(root: Path) -> list[str]:
     text = replace_in_function(
         text,
         rel,
-        "compat_sys_getdents_set_df_sb",
+        "compat_sys_getdents_df_alloc_var",
+        "COMPAT_SYSCALL_DEFINE3(getdents, unsigned int, fd,",
+        "\tfdput_pos(f);",
+        "\tint error;",
+        "\tint error;\n\tchar *df_alloc = NULL;",
+        "char *df_alloc = NULL;",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "compat_sys_getdents_df_hook",
         "COMPAT_SYSCALL_DEFINE3(getdents, unsigned int, fd,",
         "\tfdput_pos(f);",
         "\terror = iterate_dir(f.file, &buf.ctx);",
-        "\tbuf.df_sb = file_inode(f.file)->i_sb;\n\terror = iterate_dir(f.file, &buf.ctx);",
-        "buf.df_sb = file_inode(f.file)->i_sb;",
+        (
+            "\tbuf.df_sb = file_inode(f.file)->i_sb;\n"
+            "\tdf_getdents_init_dir(f.file, &df_alloc, &buf.df_dir, &buf.df_dir_len);\n"
+            "\terror = iterate_dir(f.file, &buf.ctx);\n"
+            "\tdf_getdents_free_dir(df_alloc);"
+        ),
+        "df_getdents_init_dir(f.file",
     )
     write_unix(p, text)
     return [
         "include",
-        "getdents_cb_df_sb",
+        "getdents_cb_df_fields",
+        "filldir_hide_dirent",
         "filldir_ino_align",
-        "sys_getdents_set_df_sb",
-        "getdents_cb64_df_sb",
+        "sys_getdents_df_alloc_var",
+        "sys_getdents_df_hook",
+        "getdents_cb64_df_fields",
+        "filldir64_hide_dirent",
         "filldir64_ino_align",
-        "sys_getdents64_set_df_sb",
-        "compat_getdents_cb_df_sb",
+        "sys_getdents64_df_alloc_var",
+        "sys_getdents64_df_hook",
+        "compat_getdents_cb_df_fields",
+        "compat_filldir_hide_dirent",
         "compat_filldir_ino_align",
-        "compat_sys_getdents_set_df_sb",
+        "compat_sys_getdents_df_alloc_var",
+        "compat_sys_getdents_df_hook",
     ]
 
 
@@ -1312,7 +1891,7 @@ def patch_fs_open(root: Path) -> list[str]:
     text = ensure_include(text, rel, "#include <linux/compat.h>", "#include <linux/df_kernel.h>")
     hits = ["include"]
 
-    # 1) do_faccessat: support both SUSFS branch and vanilla/#else branch
+    # 1) do_faccessat: support both SUSFS branch and vanilla/#else branch (single-pass)
     facc_start = "static long do_faccessat(int dfd, const char __user *filename, int mode, int flags)"
     facc_end = "\tif (res)\n\t\tgoto out;\n\n\tinode = d_backing_inode(path.dentry);"
     s_idx = text.find(facc_start)
@@ -1328,42 +1907,40 @@ def patch_fs_open(root: Path) -> list[str]:
     )
     susfs_repl = (
         "orig_flow:\n"
-        "\tif (!IS_ERR(fname) && df_should_filter_path_at(dfd, fname->name)) {\n"
-        "\t\tputname(fname);\n"
-        "\t\tres = -ENOENT;\n"
-        "\t\tgoto out;\n"
-        "\t}\n"
-        "\t{\n"
-        "\t\tstruct filename *df_alt = IS_ERR(fname) ? NULL : df_maybe_redirect_prop_at(dfd, fname->name);\n"
-        "\t\tif (df_alt) {\n"
-        "\t\t\tres = filename_lookup(dfd, df_alt, lookup_flags, &path, NULL);\n"
-        "\t\t\tputname(df_alt);\n"
-        "\t\t\tif (res == -ENOENT)\n"
-        "\t\t\t\tres = filename_lookup(dfd, fname, lookup_flags, &path, NULL);\n"
-        "\t\t} else {\n"
-        "\t\t\tres = filename_lookup(dfd, fname, lookup_flags, &path, NULL);\n"
-        "\t\t}\n"
-        "\t}\n"
-        "\tputname(fname);"
-    )
-    vanilla_anchor = "\tres = user_path_at(dfd, filename, lookup_flags, &path);"
-    vanilla_repl = (
-        "\t{\n"
-        "\t\tstruct filename *df_fn = getname_flags(filename, lookup_flags, NULL);\n"
-        "\t\tif (!IS_ERR(df_fn) && df_should_filter_path_at(dfd, df_fn->name)) {\n"
-        "\t\t\tputname(df_fn);\n"
-        "\t\t\tres = -ENOENT;\n"
-        "\t\t\tgoto out;\n"
-        "\t\t}\n"
-        "\t\tif (!IS_ERR(df_fn)) {\n"
-        "\t\t\tstruct filename *df_alt = df_maybe_redirect_prop_at(dfd, df_fn->name);\n"
+        "\tif (!IS_ERR(fname)) {\n"
+        "\t\tstruct filename *df_alt = NULL;\n\n"
+        "\t\tres = df_check_open_path_at(dfd, fname->name, &df_alt);\n"
+        "\t\tif (!res) {\n"
         "\t\t\tif (df_alt) {\n"
         "\t\t\t\tres = filename_lookup(dfd, df_alt, lookup_flags, &path, NULL);\n"
         "\t\t\t\tputname(df_alt);\n"
         "\t\t\t\tif (res == -ENOENT)\n"
-        "\t\t\t\t\tres = filename_lookup(dfd, df_fn, lookup_flags, &path, NULL);\n"
+        "\t\t\t\t\tres = filename_lookup(dfd, fname, lookup_flags, &path, NULL);\n"
         "\t\t\t} else {\n"
-        "\t\t\t\tres = filename_lookup(dfd, df_fn, lookup_flags, &path, NULL);\n"
+        "\t\t\t\tres = filename_lookup(dfd, fname, lookup_flags, &path, NULL);\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t\tputname(fname);\n"
+        "\t} else {\n"
+        "\t\tres = PTR_ERR(fname);\n"
+        "\t}"
+    )
+    vanilla_anchor = "\tres = user_path_at(dfd, filename, lookup_flags, &path);"
+    vanilla_repl = (
+        "\t{\n"
+        "\t\tstruct filename *df_fn = getname_flags(filename, lookup_flags, NULL);\n\n"
+        "\t\tif (!IS_ERR(df_fn)) {\n"
+        "\t\t\tstruct filename *df_alt = NULL;\n\n"
+        "\t\t\tres = df_check_open_path_at(dfd, df_fn->name, &df_alt);\n"
+        "\t\t\tif (!res) {\n"
+        "\t\t\t\tif (df_alt) {\n"
+        "\t\t\t\t\tres = filename_lookup(dfd, df_alt, lookup_flags, &path, NULL);\n"
+        "\t\t\t\t\tputname(df_alt);\n"
+        "\t\t\t\t\tif (res == -ENOENT)\n"
+        "\t\t\t\t\t\tres = filename_lookup(dfd, df_fn, lookup_flags, &path, NULL);\n"
+        "\t\t\t\t} else {\n"
+        "\t\t\t\t\tres = filename_lookup(dfd, df_fn, lookup_flags, &path, NULL);\n"
+        "\t\t\t\t}\n"
         "\t\t\t}\n"
         "\t\t\tputname(df_fn);\n"
         "\t\t} else {\n"
@@ -1372,7 +1949,7 @@ def patch_fs_open(root: Path) -> list[str]:
         "\t}"
     )
 
-    if "df_should_filter_path_at(" not in facc_body:
+    if "df_check_open_path_at(" not in facc_body:
         matched_any = False
         if susfs_anchor in facc_body:
             if facc_body.count(susfs_anchor) != 1:
@@ -1392,7 +1969,41 @@ def patch_fs_open(root: Path) -> list[str]:
     else:
         hits.append("do_faccessat_already_applied")
 
-    # 2) do_sys_openat2
+    # 2) sys_chdir: filter hidden paths & redirect /dev/__properties__ cleanly via getname_flags
+    text = replace_in_function(
+        text,
+        rel,
+        "sys_chdir_filter_redir",
+        "SYSCALL_DEFINE1(chdir, const char __user *, filename)",
+        "SYSCALL_DEFINE1(fchdir, unsigned int, fd)",
+        "\terror = user_path_at(AT_FDCWD, filename, lookup_flags, &path);",
+        (
+            "\t{\n"
+            "\t\tstruct filename *df_fn = getname_flags(filename, lookup_flags, NULL);\n\n"
+            "\t\tif (!IS_ERR(df_fn)) {\n"
+            "\t\t\tstruct filename *df_alt = NULL;\n\n"
+            "\t\t\terror = df_check_open_path_at(AT_FDCWD, df_fn->name, &df_alt);\n"
+            "\t\t\tif (!error) {\n"
+            "\t\t\t\tif (df_alt) {\n"
+            "\t\t\t\t\terror = filename_lookup(AT_FDCWD, df_alt, lookup_flags, &path, NULL);\n"
+            "\t\t\t\t\tputname(df_alt);\n"
+            "\t\t\t\t\tif (error == -ENOENT)\n"
+            "\t\t\t\t\t\terror = filename_lookup(AT_FDCWD, df_fn, lookup_flags, &path, NULL);\n"
+            "\t\t\t\t} else {\n"
+            "\t\t\t\t\terror = filename_lookup(AT_FDCWD, df_fn, lookup_flags, &path, NULL);\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
+            "\t\t\tputname(df_fn);\n"
+            "\t\t} else {\n"
+            "\t\t\terror = PTR_ERR(df_fn);\n"
+            "\t\t}\n"
+            "\t}"
+        ),
+        "df_check_open_path_at(AT_FDCWD, df_fn->name, &df_alt)",
+    )
+    hits.append("sys_chdir_filter_redir")
+
+    # 3) do_sys_openat2 (single-pass)
     text = replace_in_function(
         text,
         rel,
@@ -1427,11 +2038,11 @@ def patch_fs_open(root: Path) -> list[str]:
             "\ttmp = getname(filename);\n"
             "\tif (IS_ERR(tmp))\n"
             "\t\treturn PTR_ERR(tmp);\n\n"
-            "\tif (df_should_filter_path_at(dfd, tmp->name)) {\n"
+            "\tfd = df_check_open_path_at(dfd, tmp->name, &df_alt);\n"
+            "\tif (fd) {\n"
             "\t\tputname(tmp);\n"
-            "\t\treturn -ENOENT;\n"
-            "\t}\n"
-            "\tdf_alt = df_maybe_redirect_prop_at(dfd, tmp->name);\n\n"
+            "\t\treturn fd;\n"
+            "\t}\n\n"
             "\tfd = get_unused_fd_flags(how->flags);\n"
             "\tif (fd >= 0) {\n"
             "\t\tstruct file *f = do_filp_open(dfd, df_alt ? df_alt : tmp, &op);\n"
@@ -1449,7 +2060,7 @@ def patch_fs_open(root: Path) -> list[str]:
             "\t\tputname(df_alt);\n"
             "\tputname(tmp);"
         ),
-        "df_maybe_redirect_prop_at(dfd, tmp->name)",
+        "df_check_open_path_at(dfd, tmp->name, &df_alt)",
     )
     hits.append("do_sys_openat2_filter_redir")
     write_unix(p, text)
@@ -1470,10 +2081,11 @@ def patch_fs_stat(root: Path) -> list[str]:
         "retry:\n\terror = filename_lookup(dfd, filename, lookup_flags, &path, NULL);",
         (
             "retry:\n"
-            "\tif (!IS_ERR_OR_NULL(filename) && df_should_filter_path_at(dfd, filename->name))\n"
-            "\t\treturn -ENOENT;\n"
-            "\t{\n"
-            "\t\tstruct filename *df_alt = IS_ERR_OR_NULL(filename) ? NULL : df_maybe_redirect_prop_at(dfd, filename->name);\n"
+            "\tif (!IS_ERR_OR_NULL(filename)) {\n"
+            "\t\tstruct filename *df_alt = NULL;\n\n"
+            "\t\terror = df_check_open_path_at(dfd, filename->name, &df_alt);\n"
+            "\t\tif (error)\n"
+            "\t\t\tgoto out;\n"
             "\t\tif (df_alt) {\n"
             "\t\t\terror = filename_lookup(dfd, df_alt, lookup_flags, &path, NULL);\n"
             "\t\t\tputname(df_alt);\n"
@@ -1482,9 +2094,11 @@ def patch_fs_stat(root: Path) -> list[str]:
             "\t\t} else {\n"
             "\t\t\terror = filename_lookup(dfd, filename, lookup_flags, &path, NULL);\n"
             "\t\t}\n"
+            "\t} else {\n"
+            "\t\terror = filename_lookup(dfd, filename, lookup_flags, &path, NULL);\n"
             "\t}"
         ),
-        "df_should_filter_path_at(dfd, filename->name)",
+        "df_check_open_path_at(dfd, filename->name, &df_alt)",
     )
     text = replace_in_function(
         text,
@@ -1501,8 +2115,34 @@ def patch_fs_stat(root: Path) -> list[str]:
         ),
         "df_apply_stat(path, stat)",
     )
+    text = replace_in_function(
+        text,
+        rel,
+        "do_readlinkat_filter_redir",
+        "static int do_readlinkat(int dfd, const char __user *pathname,",
+        "SYSCALL_DEFINE4(readlinkat,",
+        "\terror = user_path_at_empty(dfd, pathname, lookup_flags, &path, &empty);",
+        (
+            "\t{\n"
+            "\t\tstruct filename *df_fn = getname_flags(pathname, lookup_flags, &empty);\n\n"
+            "\t\tif (IS_ERR(df_fn)) {\n"
+            "\t\t\terror = PTR_ERR(df_fn);\n"
+            "\t\t} else if (df_should_filter_path_at(dfd, df_fn->name)) {\n"
+            "\t\t\tputname(df_fn);\n"
+            "\t\t\treturn -ENOENT;\n"
+            "\t\t} else if (df_is_file_redir_src_at(dfd, df_fn->name)) {\n"
+            "\t\t\tputname(df_fn);\n"
+            "\t\t\treturn -EINVAL;\n"
+            "\t\t} else {\n"
+            "\t\t\terror = filename_lookup(dfd, df_fn, lookup_flags, &path, NULL);\n"
+            "\t\t\tputname(df_fn);\n"
+            "\t\t}\n"
+            "\t}"
+        ),
+        "df_is_file_redir_src_at(dfd, df_fn->name)",
+    )
     write_unix(p, text)
-    return ["include", "vfs_statx_filter_redir", "vfs_getattr_anti_homo"]
+    return ["include", "vfs_statx_filter_redir", "vfs_getattr_anti_homo", "do_readlinkat_filter_redir"]
 
 
 def patch_fs_statfs(root: Path) -> list[str]:
@@ -1526,8 +2166,98 @@ def patch_fs_statfs(root: Path) -> list[str]:
         ),
         "df_apply_statfs(dentry, buf)",
     )
+    text = replace_in_function(
+        text,
+        rel,
+        "user_statfs_filter",
+        "int user_statfs(const char __user *pathname, struct kstatfs *st)",
+        "int fd_statfs(int fd, struct kstatfs *st)",
+        "\terror = user_path_at(AT_FDCWD, pathname, lookup_flags, &path);",
+        (
+            "\t{\n"
+            "\t\tstruct filename *df_fn = getname_flags(pathname, lookup_flags, NULL);\n\n"
+            "\t\tif (IS_ERR(df_fn)) {\n"
+            "\t\t\terror = PTR_ERR(df_fn);\n"
+            "\t\t} else if (df_should_filter_path_at(AT_FDCWD, df_fn->name)) {\n"
+            "\t\t\tputname(df_fn);\n"
+            "\t\t\treturn -ENOENT;\n"
+            "\t\t} else {\n"
+            "\t\t\terror = filename_lookup(AT_FDCWD, df_fn, lookup_flags, &path, NULL);\n"
+            "\t\t\tputname(df_fn);\n"
+            "\t\t}\n"
+            "\t}"
+        ),
+        "df_should_filter_path_at(AT_FDCWD, df_fn->name)",
+    )
     write_unix(p, text)
-    return ["include", "statfs_by_dentry_align"]
+    return ["include", "statfs_by_dentry_align", "user_statfs_filter"]
+
+
+def patch_fs_exec(root: Path) -> list[str]:
+    rel = "fs/exec.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/uaccess.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "do_open_execat_filter",
+        "static struct file *do_open_execat(int fd, struct filename *name, int flags)",
+        "struct file *open_exec(const char *name)",
+        "\tfile = do_filp_open(fd, name, &open_exec_flags);",
+        (
+            "\tif (!IS_ERR_OR_NULL(name) && df_should_filter_path_at(fd, name->name))\n"
+            "\t\treturn ERR_PTR(-ENOENT);\n\n"
+            "\tfile = do_filp_open(fd, name, &open_exec_flags);"
+        ),
+        "df_should_filter_path_at(fd, name->name)",
+    )
+    write_unix(p, text)
+    return ["include", "do_open_execat_filter"]
+
+
+def patch_fs_xattr(root: Path) -> list[str]:
+    rel = "fs/xattr.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/uaccess.h>", "#include <linux/df_kernel.h>")
+    xattr_old = "\terror = user_path_at(AT_FDCWD, pathname, lookup_flags, &path);"
+    xattr_new = (
+        "\t{\n"
+        "\t\tstruct filename *df_fn = getname_flags(pathname, lookup_flags, NULL);\n\n"
+        "\t\tif (IS_ERR(df_fn)) {\n"
+        "\t\t\terror = PTR_ERR(df_fn);\n"
+        "\t\t} else if (df_should_filter_path_at(AT_FDCWD, df_fn->name)) {\n"
+        "\t\t\tputname(df_fn);\n"
+        "\t\t\treturn -ENOENT;\n"
+        "\t\t} else {\n"
+        "\t\t\terror = filename_lookup(AT_FDCWD, df_fn, lookup_flags, &path, NULL);\n"
+        "\t\t\tputname(df_fn);\n"
+        "\t\t}\n"
+        "\t}"
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "path_getxattr_filter",
+        "static ssize_t path_getxattr(const char __user *pathname,",
+        "SYSCALL_DEFINE4(getxattr,",
+        xattr_old,
+        xattr_new,
+        "df_should_filter_path_at(AT_FDCWD, df_fn->name)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "path_listxattr_filter",
+        "static ssize_t path_listxattr(const char __user *pathname, char __user *list,",
+        "SYSCALL_DEFINE3(listxattr,",
+        xattr_old,
+        xattr_new,
+        "df_should_filter_path_at(AT_FDCWD, df_fn->name)",
+    )
+    write_unix(p, text)
+    return ["include", "path_getxattr_filter", "path_listxattr_filter"]
 
 
 def patch_net_rtnetlink(root: Path) -> list[str]:
@@ -1585,8 +2315,179 @@ def patch_net_procfs(root: Path) -> list[str]:
         ),
         "df_should_hide_netdev_current(",
     )
+    text = replace_in_function(
+        text,
+        rel,
+        "dev_mc_seq_show_net_hide",
+        "static int dev_mc_seq_show(struct seq_file *seq, void *v)",
+        "static const struct seq_operations dev_mc_seq_ops =",
+        "\tif (v == SEQ_START_TOKEN)\n\t\treturn 0;",
+        (
+            "\tif (v == SEQ_START_TOKEN)\n"
+            "\t\treturn 0;\n\n"
+            "\tif (df_should_hide_netdev_current(dev->name))\n"
+            "\t\treturn 0;"
+        ),
+        "df_should_hide_netdev_current(dev->name)",
+    )
     write_unix(p, text)
-    return ["include", "dev_seq_show_net_hide"]
+    return ["include", "dev_seq_show_net_hide", "dev_mc_seq_show_net_hide"]
+
+
+def patch_net_fib_rules(root: Path) -> list[str]:
+    rel = "net/core/fib_rules.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <net/fib_rules.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "dump_rules_net_hide",
+        "static int dump_rules(struct sk_buff *skb, struct netlink_callback *cb,",
+        "static int fib_valid_dumprule_req(",
+        "\t\tif (idx < cb->args[1])\n\t\t\tgoto skip;",
+        (
+            "\t\tif (idx < cb->args[1])\n"
+            "\t\t\tgoto skip;\n\n"
+            "\t\tif ((rule->iifname[0] && df_should_hide_netdev_current(rule->iifname)) ||\n"
+            "\t\t    (rule->oifname[0] && df_should_hide_netdev_current(rule->oifname)))\n"
+            "\t\t\tgoto skip;"
+        ),
+        "df_should_hide_netdev_current(rule->iifname)",
+    )
+    write_unix(p, text)
+    return ["include", "dump_rules_net_hide"]
+
+
+def patch_net_ipv4_route(root: Path) -> list[str]:
+    rel = "net/ipv4/route.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <net/lwtunnel.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "inet_rtm_getroute_iif_hide",
+        "static int inet_rtm_getroute(struct sk_buff *in_skb, struct nlmsghdr *nlh,",
+        "void ip_rt_multicast_event(",
+        "\t\tdev = dev_get_by_index_rcu(net, iif);\n\t\tif (!dev) {\n\t\t\terr = -ENODEV;\n\t\t\tgoto errout_rcu;\n\t\t}",
+        (
+            "\t\tdev = dev_get_by_index_rcu(net, iif);\n"
+            "\t\tif (!dev || df_should_hide_netdev_current(dev->name)) {\n"
+            "\t\t\terr = -ENODEV;\n"
+            "\t\t\tgoto errout_rcu;\n"
+            "\t\t}"
+        ),
+        "!dev || df_should_hide_netdev_current(dev->name)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "inet_rtm_getroute_oif_hide",
+        "static int inet_rtm_getroute(struct sk_buff *in_skb, struct nlmsghdr *nlh,",
+        "void ip_rt_multicast_event(",
+        "\tif (err)\n\t\tgoto errout_rcu;\n\n\tif (rtm->rtm_flags & RTM_F_NOTIFY)",
+        (
+            "\tif (err)\n"
+            "\t\tgoto errout_rcu;\n\n"
+            "\tif (rt && rt->dst.dev && df_should_hide_netdev_current(rt->dst.dev->name)) {\n"
+            "\t\terr = -ENETUNREACH;\n"
+            "\t\tgoto errout_rcu;\n"
+            "\t}\n"
+            "\tif (res.fi) {\n"
+            "\t\tunsigned int df_nhsel, df_nhs = fib_info_num_path(res.fi);\n\n"
+            "\t\tfor (df_nhsel = 0; df_nhsel < df_nhs; df_nhsel++) {\n"
+            "\t\t\tstruct fib_nh_common *df_nhc = fib_info_nhc(res.fi, df_nhsel);\n\n"
+            "\t\t\tif (df_nhc && df_nhc->nhc_dev &&\n"
+            "\t\t\t    df_should_hide_netdev_current(df_nhc->nhc_dev->name)) {\n"
+            "\t\t\t\terr = -ENETUNREACH;\n"
+            "\t\t\t\tgoto errout_rcu;\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}\n\n"
+            "\tif (rtm->rtm_flags & RTM_F_NOTIFY)"
+        ),
+        "df_should_hide_netdev_current(rt->dst.dev->name)",
+    )
+    write_unix(p, text)
+    return ["include", "inet_rtm_getroute_iif_hide", "inet_rtm_getroute_oif_hide"]
+
+
+def patch_net_igmp(root: Path) -> list[str]:
+    rel = "net/ipv4/igmp.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/igmp.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "igmp_mc_seq_show_net_hide",
+        "static int igmp_mc_seq_show(struct seq_file *seq, void *v)",
+        "static const struct seq_operations igmp_mc_seq_ops =",
+        "\t\tchar   *querier;\n\t\tlong delta;",
+        (
+            "\t\tchar   *querier;\n"
+            "\t\tlong delta;\n\n"
+            "\t\tif (state->dev && df_should_hide_netdev_current(state->dev->name))\n"
+            "\t\t\treturn 0;"
+        ),
+        "df_should_hide_netdev_current(state->dev->name)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "igmp_mcf_seq_show_net_hide",
+        "static int igmp_mcf_seq_show(struct seq_file *seq, void *v)",
+        "static const struct seq_operations igmp_mcf_seq_ops =",
+        "\t} else {\n\t\tseq_printf(seq,",
+        (
+            "\t} else {\n"
+            "\t\tif (state->dev && df_should_hide_netdev_current(state->dev->name))\n"
+            "\t\t\treturn 0;\n"
+            "\t\tseq_printf(seq,"
+        ),
+        "df_should_hide_netdev_current(state->dev->name)",
+    )
+    write_unix(p, text)
+    return ["include", "igmp_mc_seq_show_net_hide", "igmp_mcf_seq_show_net_hide"]
+
+
+def patch_net_ipv6_mcast(root: Path) -> list[str]:
+    rel = "net/ipv6/mcast.c"
+    p = root / rel
+    text = read_unix(p)
+    text = ensure_include(text, rel, "#include <linux/proc_fs.h>", "#include <linux/df_kernel.h>")
+    text = replace_in_function(
+        text,
+        rel,
+        "igmp6_mc_seq_show_net_hide",
+        "static int igmp6_mc_seq_show(struct seq_file *seq, void *v)",
+        "static const struct seq_operations igmp6_mc_seq_ops =",
+        "\tstruct igmp6_mc_iter_state *state = igmp6_mc_seq_private(seq);",
+        (
+            "\tstruct igmp6_mc_iter_state *state = igmp6_mc_seq_private(seq);\n\n"
+            "\tif (state->dev && df_should_hide_netdev_current(state->dev->name))\n"
+            "\t\treturn 0;"
+        ),
+        "df_should_hide_netdev_current(state->dev->name)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "igmp6_mcf_seq_show_net_hide",
+        "static int igmp6_mcf_seq_show(struct seq_file *seq, void *v)",
+        "static const struct seq_operations igmp6_mcf_seq_ops =",
+        "\t} else {\n\t\tseq_printf(seq,",
+        (
+            "\t} else {\n"
+            "\t\tif (state->dev && df_should_hide_netdev_current(state->dev->name))\n"
+            "\t\t\treturn 0;\n"
+            "\t\tseq_printf(seq,"
+        ),
+        "df_should_hide_netdev_current(state->dev->name)",
+    )
+    write_unix(p, text)
+    return ["include", "igmp6_mc_seq_show_net_hide", "igmp6_mcf_seq_show_net_hide"]
 
 
 def patch_net_devinet(root: Path) -> list[str]:
@@ -1636,14 +2537,27 @@ def patch_net_fib_trie(root: Path) -> list[str]:
         "fib_route_seq_show_net_hide",
         "static int fib_route_seq_show(struct seq_file *seq, void *v)",
         "static const struct seq_operations fib_route_seq_ops =",
-        "\t\tif (fi) {\n\t\t\tstruct fib_nh_common *nhc = fib_info_nhc(fi, 0);",
+        "\t\tif (fa->tb_id != tb->tb_id)\n\t\t\tcontinue;\n\n\t\tseq_setwidth(seq, 127);",
         (
+            "\t\tif (fa->tb_id != tb->tb_id)\n"
+            "\t\t\tcontinue;\n\n"
             "\t\tif (fi) {\n"
-            "\t\t\tstruct fib_nh_common *nhc = fib_info_nhc(fi, 0);\n"
-            "\t\t\tif (nhc->nhc_dev && df_should_hide_netdev_current(nhc->nhc_dev->name))\n"
-            "\t\t\t\tcontinue;"
+            "\t\t\tunsigned int df_nhsel, df_nhs = fib_info_num_path(fi);\n"
+            "\t\t\tbool df_hide = false;\n\n"
+            "\t\t\tfor (df_nhsel = 0; df_nhsel < df_nhs; df_nhsel++) {\n"
+            "\t\t\t\tstruct fib_nh_common *df_nhc = fib_info_nhc(fi, df_nhsel);\n\n"
+            "\t\t\t\tif (df_nhc && df_nhc->nhc_dev &&\n"
+            "\t\t\t\t    df_should_hide_netdev_current(df_nhc->nhc_dev->name)) {\n"
+            "\t\t\t\t\tdf_hide = true;\n"
+            "\t\t\t\t\tbreak;\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
+            "\t\t\tif (df_hide)\n"
+            "\t\t\t\tcontinue;\n"
+            "\t\t}\n\n"
+            "\t\tseq_setwidth(seq, 127);"
         ),
-        "df_should_hide_netdev_current(nhc->nhc_dev->name)",
+        "df_should_hide_netdev_current(df_nhc->nhc_dev->name)",
     )
     text = replace_in_function(
         text,
@@ -1656,16 +2570,72 @@ def patch_net_fib_trie(root: Path) -> list[str]:
             "\t\tif (tb->tb_id != fa->tb_id)\n"
             "\t\t\tgoto next;\n\n"
             "\t\tif (fi) {\n"
-            "\t\t\tstruct fib_nh_common *df_nhc = fib_info_nhc(fi, 0);\n\n"
-            "\t\t\tif (df_nhc && df_nhc->nhc_dev &&\n"
-            "\t\t\t    df_should_hide_netdev_current(df_nhc->nhc_dev->name))\n"
+            "\t\t\tunsigned int df_nhsel, df_nhs = fib_info_num_path(fi);\n"
+            "\t\t\tbool df_hide = false;\n\n"
+            "\t\t\tfor (df_nhsel = 0; df_nhsel < df_nhs; df_nhsel++) {\n"
+            "\t\t\t\tstruct fib_nh_common *df_nhc = fib_info_nhc(fi, df_nhsel);\n\n"
+            "\t\t\t\tif (df_nhc && df_nhc->nhc_dev &&\n"
+            "\t\t\t\t    df_should_hide_netdev_current(df_nhc->nhc_dev->name)) {\n"
+            "\t\t\t\t\tdf_hide = true;\n"
+            "\t\t\t\t\tbreak;\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
+            "\t\t\tif (df_hide)\n"
             "\t\t\t\tgoto next;\n"
             "\t\t}"
         ),
         "df_should_hide_netdev_current(df_nhc->nhc_dev->name)",
     )
+    text = replace_in_function(
+        text,
+        rel,
+        "fib_trie_seq_show_net_hide",
+        "static int fib_trie_seq_show(struct seq_file *seq, void *v)",
+        "static const struct seq_operations fib_trie_seq_ops =",
+        (
+            "\t\t__be32 val = htonl(n->key);\n"
+            "\t\tstruct fib_alias *fa;\n\n"
+            "\t\tseq_indent(seq, iter->depth);\n"
+            "\t\tseq_printf(seq, \"  |-- %pI4\\n\", &val);\n\n"
+            "\t\thlist_for_each_entry_rcu(fa, &n->leaf, fa_list) {\n"
+            "\t\t\tchar buf1[32], buf2[32];"
+        ),
+        (
+            "\t\t__be32 val = htonl(n->key);\n"
+            "\t\tstruct fib_alias *fa;\n"
+            "\t\tbool df_printed = false;\n\n"
+            "\t\thlist_for_each_entry_rcu(fa, &n->leaf, fa_list) {\n"
+            "\t\t\tstruct fib_info *fi = fa->fa_info;\n"
+            "\t\t\tchar buf1[32], buf2[32];\n\n"
+            "\t\t\tif (fi) {\n"
+            "\t\t\t\tunsigned int df_nhsel, df_nhs = fib_info_num_path(fi);\n"
+            "\t\t\t\tbool df_hide = false;\n\n"
+            "\t\t\t\tfor (df_nhsel = 0; df_nhsel < df_nhs; df_nhsel++) {\n"
+            "\t\t\t\t\tstruct fib_nh_common *df_nhc = fib_info_nhc(fi, df_nhsel);\n\n"
+            "\t\t\t\t\tif (df_nhc && df_nhc->nhc_dev &&\n"
+            "\t\t\t\t\t    df_should_hide_netdev_current(df_nhc->nhc_dev->name)) {\n"
+            "\t\t\t\t\t\tdf_hide = true;\n"
+            "\t\t\t\t\t\tbreak;\n"
+            "\t\t\t\t\t}\n"
+            "\t\t\t\t}\n"
+            "\t\t\t\tif (df_hide)\n"
+            "\t\t\t\t\tcontinue;\n"
+            "\t\t\t}\n"
+            "\t\t\tif (!df_printed) {\n"
+            "\t\t\t\tseq_indent(seq, iter->depth);\n"
+            "\t\t\t\tseq_printf(seq, \"  |-- %pI4\\n\", &val);\n"
+            "\t\t\t\tdf_printed = true;\n"
+            "\t\t\t}"
+        ),
+        "df_should_hide_netdev_current(df_nhc->nhc_dev->name)",
+    )
     write_unix(p, text)
-    return ["include", "fib_route_seq_show_net_hide", "fn_trie_dump_leaf_net_hide"]
+    return [
+        "include",
+        "fib_route_seq_show_net_hide",
+        "fn_trie_dump_leaf_net_hide",
+        "fib_trie_seq_show_net_hide",
+    ]
 
 
 def patch_net_arp(root: Path) -> list[str]:
@@ -1694,10 +2664,11 @@ def patch_net_arp(root: Path) -> list[str]:
         "arp_format_pneigh_net_hide",
         "static void arp_format_pneigh_entry(struct seq_file *seq,",
         "static int arp_seq_show(",
-        "\tstruct net_device *dev = n->dev;\n\tint hatype = dev ? dev->type : 0;",
+        "\tstruct net_device *dev = n->dev;\n\tint hatype = dev ? dev->type : 0;\n\tchar tbuf[16];",
         (
             "\tstruct net_device *dev = n->dev;\n"
-            "\tint hatype = dev ? dev->type : 0;\n\n"
+            "\tint hatype = dev ? dev->type : 0;\n"
+            "\tchar tbuf[16];\n\n"
             "\tif (dev && df_should_hide_netdev_current(dev->name))\n"
             "\t\treturn;"
         ),
@@ -1831,6 +2802,52 @@ def patch_net_ipv6_route(root: Path) -> list[str]:
     p = root / rel
     text = read_unix(p)
     text = ensure_include(text, rel, "#include <net/lwtunnel.h>", "#include <linux/df_kernel.h>")
+    text = replace_exact_once(
+        text,
+        rel,
+        "df_is_hidden_netdev_fib6_helper",
+        (
+            "struct fib6_nh_exception_dump_walker {\n"
+            "\tstruct rt6_rtnl_dump_arg *dump;"
+        ),
+        (
+            "static int df_is_hidden_netdev_fib6_nh(struct fib6_nh *nh, void *arg)\n"
+            "{\n"
+            "\treturn (nh && nh->fib_nh_dev &&\n"
+            "\t\tdf_should_hide_netdev_current(nh->fib_nh_dev->name)) ? 1 : 0;\n"
+            "}\n\n"
+            "static bool df_is_hidden_netdev_fib6(const struct fib6_info *f6i)\n"
+            "{\n"
+            "\tif (!f6i)\n"
+            "\t\treturn false;\n"
+            "\tif (f6i->nh)\n"
+            "\t\treturn !!nexthop_for_each_fib6_nh(f6i->nh,\n"
+            "\t\t\t\t\t\t  df_is_hidden_netdev_fib6_nh, NULL);\n"
+            "\tif (f6i->fib6_nh->fib_nh_dev &&\n"
+            "\t    df_should_hide_netdev_current(f6i->fib6_nh->fib_nh_dev->name))\n"
+            "\t\treturn true;\n"
+            "\tif (READ_ONCE(f6i->fib6_nsiblings)) {\n"
+            "\t\tconst struct fib6_info *sibling;\n\n"
+            "\t\trcu_read_lock();\n"
+            "\t\tlist_for_each_entry_rcu(sibling, &f6i->fib6_siblings,\n"
+            "\t\t\t\t\tfib6_siblings) {\n"
+            "\t\t\tif (sibling->fib6_nh->fib_nh_dev &&\n"
+            "\t\t\t    df_should_hide_netdev_current(sibling->fib6_nh->fib_nh_dev->name)) {\n"
+            "\t\t\t\trcu_read_unlock();\n"
+            "\t\t\t\treturn true;\n"
+            "\t\t\t}\n"
+            "\t\t\tif (!READ_ONCE(f6i->fib6_nsiblings))\n"
+            "\t\t\t\tbreak;\n"
+            "\t\t}\n"
+            "\t\trcu_read_unlock();\n"
+            "\t}\n"
+            "\treturn false;\n"
+            "}\n\n"
+            "struct fib6_nh_exception_dump_walker {\n"
+            "\tstruct rt6_rtnl_dump_arg *dump;"
+        ),
+        "df_is_hidden_netdev_fib6(",
+    )
     text = replace_in_function(
         text,
         rel,
@@ -1841,17 +2858,74 @@ def patch_net_ipv6_route(root: Path) -> list[str]:
         (
             "\tif (rt == net->ipv6.fib6_null_entry)\n"
             "\t\treturn -1;\n"
-            "\t{\n"
-            "\t\tstruct fib6_nh *df_nh = rt->nh ? nexthop_fib6_nh(rt->nh) : rt->fib6_nh;\n\n"
-            "\t\tif (df_nh && df_nh->fib_nh_dev &&\n"
-            "\t\t    df_should_hide_netdev_current(df_nh->fib_nh_dev->name))\n"
-            "\t\t\treturn -1;\n"
+            "\tif (df_is_hidden_netdev_fib6(rt))\n"
+            "\t\treturn -1;"
+        ),
+        "df_is_hidden_netdev_fib6(rt)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "inet6_rtm_getroute_iif_hide",
+        "static int inet6_rtm_getroute(struct sk_buff *in_skb, struct nlmsghdr *nlh,",
+        "void inet6_rt_notify(",
+        "\t\tdev = dev_get_by_index_rcu(net, iif);\n\t\tif (!dev) {\n\t\t\trcu_read_unlock();\n\t\t\terr = -ENODEV;\n\t\t\tgoto errout;\n\t\t}",
+        (
+            "\t\tdev = dev_get_by_index_rcu(net, iif);\n"
+            "\t\tif (!dev || df_should_hide_netdev_current(dev->name)) {\n"
+            "\t\t\trcu_read_unlock();\n"
+            "\t\t\terr = -ENODEV;\n"
+            "\t\t\tgoto errout;\n"
+            "\t\t}"
+        ),
+        "!dev || df_should_hide_netdev_current(dev->name)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "inet6_rtm_getroute_oif_hide",
+        "static int inet6_rtm_getroute(struct sk_buff *in_skb, struct nlmsghdr *nlh,",
+        "void inet6_rt_notify(",
+        "\tif (rt == net->ipv6.ip6_null_entry) {\n\t\terr = rt->dst.error;\n\t\tip6_rt_put(rt);\n\t\tgoto errout;\n\t}",
+        (
+            "\tif (rt == net->ipv6.ip6_null_entry) {\n"
+            "\t\terr = rt->dst.error;\n"
+            "\t\tip6_rt_put(rt);\n"
+            "\t\tgoto errout;\n"
+            "\t}\n\n"
+            "\tif (rt->dst.dev && df_should_hide_netdev_current(rt->dst.dev->name)) {\n"
+            "\t\terr = -ENETUNREACH;\n"
+            "\t\tip6_rt_put(rt);\n"
+            "\t\tgoto errout;\n"
             "\t}"
         ),
-        "df_should_hide_netdev_current(df_nh->fib_nh_dev->name)",
+        "df_should_hide_netdev_current(rt->dst.dev->name)",
+    )
+    text = replace_in_function(
+        text,
+        rel,
+        "inet6_rtm_getroute_from_hide",
+        "static int inet6_rtm_getroute(struct sk_buff *in_skb, struct nlmsghdr *nlh,",
+        "void inet6_rt_notify(",
+        "\tfrom = rcu_dereference(rt->from);\n\tif (from) {\n\t\tif (fibmatch)",
+        (
+            "\tfrom = rcu_dereference(rt->from);\n"
+            "\tif (from) {\n"
+            "\t\tif (df_is_hidden_netdev_fib6(from))\n"
+            "\t\t\terr = -ENETUNREACH;\n"
+            "\t\telse if (fibmatch)"
+        ),
+        "df_is_hidden_netdev_fib6(from)",
     )
     write_unix(p, text)
-    return ["include", "rt6_dump_route_net_hide"]
+    return [
+        "include",
+        "df_is_hidden_netdev_fib6_helper",
+        "rt6_dump_route_net_hide",
+        "inet6_rtm_getroute_iif_hide",
+        "inet6_rtm_getroute_oif_hide",
+        "inet6_rtm_getroute_from_hide",
+    ]
 
 
 def patch_net_ip6_fib(root: Path) -> list[str]:
@@ -1887,7 +2961,7 @@ def patch_kallsyms(root: Path) -> list[str]:
     text = read_unix(p)
     df_prefixes = [
         "df_enabled_key",
-        "df_is_target_uid_current",
+        "df_is_target_",
         "df_parse_cpu_index_after",
         "df_is_excess_cpu_path",
         "df_apply_",
@@ -1896,6 +2970,9 @@ def patch_kallsyms(root: Path) -> list[str]:
         "df_proc_bootconfig_show",
         "df_proc_text_blob_show",
         "df_adjust_",
+        "df_ktime_to_host",
+        "df_vvar_",
+        "df_zap_vvar_",
         "df_idle_",
         "df_stat_",
         "df_biject",
@@ -1914,18 +2991,23 @@ def patch_kallsyms(root: Path) -> list[str]:
         "df_meminfo_proc_show",
         "df_scale_meminfo_values",
         "df_map_",
-        "df_should_hide_vma",
+        "df_dirent_",
+        "df_getdents_",
+        "df_should_hide_",
         "df_is_hidden_netdev_",
-        "df_should_hide_netdev_",
         "df_is_stable_fs_magic",
+        "df_is_file_redir_",
+        "df_is_proc_",
         "df_perturb_",
         "df_shift_ts",
         "df_kernfs_",
+        "df_vfs_res_",
         "df_resolve_",
         "df_sync_",
         "df_should_filter_path_",
+        "df_check_open_path_",
         "df_maybe_redirect_prop_",
-        "df_rewrite_prop_path_buf",
+        "df_rewrite_prop_path_",
         "df_reset_all_locked",
         "df_handle_sys_reboot",
         "df_mounts_",
@@ -2165,6 +3247,11 @@ def main() -> int:
         ("kernel/utsname_sysctl.c", patch_utsname_sysctl),
         ("kernel/sched/core.c", patch_sched_core),
         ("kernel/time/posix-timers.c", patch_posix_timers),
+        ("kernel/time/alarmtimer.c", patch_alarmtimer),
+        ("kernel/futex/syscalls.c", patch_futex_syscalls),
+        ("fs/timerfd.c", patch_fs_timerfd),
+        ("arch/arm64/kernel/vdso.c", patch_arm64_vdso),
+        ("lib/vdso/gettimeofday.c", patch_lib_vdso_gettimeofday),
         ("drivers/char/random.c", patch_random),
         ("fs/proc/cmdline.c", patch_proc_cmdline),
         ("fs/proc/bootconfig.c", patch_proc_bootconfig),
@@ -2184,14 +3271,20 @@ def main() -> int:
         ("fs/readdir.c", patch_fs_readdir),
         ("fs/stat.c", patch_fs_stat),
         ("fs/statfs.c", patch_fs_statfs),
+        ("fs/exec.c", patch_fs_exec),
+        ("fs/xattr.c", patch_fs_xattr),
         ("net/core/rtnetlink.c", patch_net_rtnetlink),
         ("net/core/net-procfs.c", patch_net_procfs),
+        ("net/core/fib_rules.c", patch_net_fib_rules),
         ("net/ipv4/devinet.c", patch_net_devinet),
+        ("net/ipv4/route.c", patch_net_ipv4_route),
         ("net/ipv4/fib_trie.c", patch_net_fib_trie),
         ("net/ipv4/arp.c", patch_net_arp),
+        ("net/ipv4/igmp.c", patch_net_igmp),
         ("net/ipv6/addrconf.c", patch_net_addrconf),
         ("net/ipv6/route.c", patch_net_ipv6_route),
         ("net/ipv6/ip6_fib.c", patch_net_ip6_fib),
+        ("net/ipv6/mcast.c", patch_net_ipv6_mcast),
         ("net/core/dev_ioctl.c", patch_net_dev_ioctl),
         ("drivers/kernelsu/manager/manager.c", patch_ksu_manager_headless),
         ("drivers/kernelsu/policy/allowlist.c", patch_ksu_allowlist_df_gate),

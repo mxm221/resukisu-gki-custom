@@ -1260,10 +1260,10 @@ static struct file *df_find_task_base_apk_for_pkg(uid_t uid, const char *want_pk
 			break;
 
 		rcu_read_lock();
-		parent = rcu_dereference(t->real_parent);
-		if (parent && parent != t && from_kuid(&init_user_ns, task_uid(parent)) == uid)
-			get_task_struct(parent);
-		else
+		parent = pid_alive(t) ? rcu_dereference(t->real_parent) : NULL;
+		if (!parent || parent == t ||
+		    from_kuid(&init_user_ns, task_uid(parent)) != uid ||
+		    !refcount_inc_not_zero(&parent->usage))
 			parent = NULL;
 		rcu_read_unlock();
 

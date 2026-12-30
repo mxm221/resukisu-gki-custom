@@ -35,6 +35,7 @@
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
+#include <linux/security.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -46,6 +47,7 @@
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>
 #include <linux/user_namespace.h>
+#include <linux/userfaultfd_k.h>
 #include <linux/utsname.h>
 #include <linux/vmalloc.h>
 
@@ -525,6 +527,52 @@ u64 df_adjust_btime_sec(u64 btime_sec)
 	if (off > 0 && btime_sec > (u64)off)
 		return btime_sec - (u64)off;
 	return btime_sec;
+}
+
+u64 df_adjust_task_start_boottime_ns(const struct task_struct *task, u64 start_ns)
+{
+	s64 off;
+
+	if (!df_is_target_uid_current())
+		return start_ns;
+
+	off = READ_ONCE(g_uptime_offset_sec);
+	if (off <= 0)
+		return start_ns;
+	if (off > 315360000LL)
+		off = 315360000LL;
+	/* Keep PID 1 / early kernel threads anchored near fake boot time */
+	if (start_ns < (u64)NSEC_PER_SEC &&
+	    (!task || task->tgid == 1 || (task->flags & PF_KTHREAD)))
+		return start_ns;
+	return start_ns + (u64)off * (u64)NSEC_PER_SEC;
+}
+
+ktime_t df_ktime_to_host(clockid_t clockid, ktime_t tim)
+{
+	s64 off;
+	ktime_t off_kt;
+
+	switch (clockid) {
+	case CLOCK_MONOTONIC:
+	case CLOCK_BOOTTIME:
+	case CLOCK_BOOTTIME_ALARM:
+		break;
+	default:
+		return tim;
+	}
+	if (!df_is_target_uid_current())
+		return tim;
+
+	off = READ_ONCE(g_uptime_offset_sec);
+	if (off <= 0)
+		return tim;
+	if (off > 315360000LL)
+		off = 315360000LL;
+	off_kt = ktime_set(off, 0);
+	if (tim < off_kt)
+		return 0;
+	return ktime_sub(tim, off_kt);
 }
 
 bool df_stat_skip_cpu(unsigned int cpu)
@@ -1033,6 +1081,161 @@ u64 df_map_dirent_ino(struct super_block *sb, u64 orig_ino, unsigned int d_type)
 		return orig_ino;
 	salt = READ_ONCE(g_anti_homo_ino_salt);
 	return df_perturb_ino_val(orig_ino, salt);
+}
+
+static bool df_dirent_is_exact_path(const char *dir_path, size_t dir_len,
+				    const char *name, int namlen,
+				    const char *target, size_t tlen)
+{
+	if (!tlen || namlen <= 0)
+		return false;
+	if (dir_len == 1 && dir_path[0] == '/')
+		return tlen == (size_t)namlen + 1 &&
+		       target[0] == '/' &&
+		       memcmp(target + 1, name, (size_t)namlen) == 0;
+	return tlen == dir_len + 1 + (size_t)namlen &&
+	       memcmp(target, dir_path, dir_len) == 0 &&
+	       target[dir_len] == '/' &&
+	       memcmp(target + dir_len + 1, name, (size_t)namlen) == 0;
+}
+
+static bool df_dirent_matches_rule(const char *dir_path, size_t dir_len,
+				   const char *name, int namlen,
+				   const char *rule, size_t rlen)
+{
+	if (!rlen || namlen <= 0)
+		return false;
+	if (dir_len >= rlen && memcmp(dir_path, rule, rlen) == 0 &&
+	    (dir_len == rlen || dir_path[rlen] == '/'))
+		return true;
+	return df_dirent_is_exact_path(dir_path, dir_len, name, namlen, rule, rlen);
+}
+
+void df_getdents_init_dir(struct file *file, char **alloc_out,
+			  const char **dir_out, size_t *len_out)
+{
+	char *kbuf, *dp;
+	size_t dlen;
+	bool is_target, is_prop;
+
+	*alloc_out = NULL;
+	*dir_out = NULL;
+	*len_out = 0;
+
+	if (!file)
+		return;
+	is_target = df_is_target_uid_current();
+	is_prop = is_target || df_is_prop_redir_current();
+	if (!is_prop)
+		return;
+	if (!is_target && !READ_ONCE(g_prop_dir_len))
+		return;
+	if (is_target && !READ_ONCE(g_prop_dir_len) && !READ_ONCE(g_path_rule_count))
+		return;
+
+	kbuf = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!kbuf)
+		return;
+	dp = d_path(&file->f_path, kbuf, PATH_MAX);
+	if (IS_ERR(dp) || dp[0] != '/') {
+		kfree(kbuf);
+		return;
+	}
+	dlen = strlen(dp);
+	while (dlen > 1 && dp[dlen - 1] == '/')
+		dlen--;
+	*alloc_out = kbuf;
+	*dir_out = dp;
+	*len_out = dlen;
+}
+
+void df_getdents_free_dir(char *alloc)
+{
+	kfree(alloc);
+}
+
+static bool df_is_file_redir_dst_locked(const char *path, size_t len)
+{
+	u32 i;
+
+	if (!path || !len || !g_file_redirs || g_file_redir_count == 0)
+		return false;
+	for (i = 0; i < g_file_redir_count; i++) {
+		u16 dlen = g_file_redirs[i].dst_len;
+
+		if (dlen > 0 && len >= (size_t)dlen &&
+		    memcmp(path, g_file_redirs[i].dst, dlen) == 0 &&
+		    (len == (size_t)dlen || path[dlen] == '/'))
+			return true;
+	}
+	return false;
+}
+
+bool df_should_hide_dirent_name(const char *dir_path, size_t dir_len,
+				const char *name, int namlen)
+{
+	bool is_target, hidden = false;
+	u32 i;
+
+	if (!dir_path || !dir_len || !name || namlen <= 0)
+		return false;
+	if ((namlen == 1 && name[0] == '.') ||
+	    (namlen == 2 && name[0] == '.' && name[1] == '.'))
+		return false;
+	if (in_atomic() || irqs_disabled())
+		return false;
+
+	is_target = df_is_target_uid_current();
+	if (!is_target && !df_is_prop_redir_current())
+		return false;
+
+	down_read(&g_df_sem);
+	if (g_prop_dir_len > 0) {
+		size_t plen = (size_t)g_prop_dir_len;
+
+		/* Inside redirected /dev/__properties__ (g_prop_dir): hide only _vf */
+		if (dir_len == plen && memcmp(dir_path, g_prop_dir, plen) == 0) {
+			hidden = (namlen == 3 && memcmp(name, "_vf", 3) == 0);
+			up_read(&g_df_sem);
+			if (hidden)
+				atomic64_inc(&g_hit_filter);
+			return hidden;
+		}
+		/* Inside g_prop_dir/_vf or deeper: hide everything unless inside an active file_redir dst */
+		if (dir_len >= plen + 4 &&
+		    memcmp(dir_path, g_prop_dir, plen) == 0 &&
+		    dir_path[plen] == '/' &&
+		    memcmp(dir_path + plen + 1, "_vf", 3) == 0 &&
+		    (dir_len == plen + 4 || dir_path[plen + 4] == '/')) {
+			if (!(is_target && df_is_file_redir_dst_locked(dir_path, dir_len)))
+				hidden = true;
+		} else if (is_target &&
+			   df_dirent_is_exact_path(dir_path, dir_len, name, namlen,
+						   g_prop_dir, plen)) {
+			/* Listing /dev: hide __df_props directory entry itself */
+			hidden = true;
+		}
+	}
+	if (!hidden && dir_len == DF_PROP_ORIG_LEN - 1 &&
+	    memcmp(dir_path, DF_PROP_ORIG_PREFIX, DF_PROP_ORIG_LEN - 1) == 0 &&
+	    namlen == 3 && memcmp(name, "_vf", 3) == 0) {
+		hidden = true;
+	}
+	if (!hidden && is_target && g_path_rule_count > 0) {
+		for (i = 0; i < g_path_rule_count; i++) {
+			if (df_dirent_matches_rule(dir_path, dir_len, name, namlen,
+						   g_path_rules[i],
+						   g_path_rule_lens[i])) {
+				hidden = true;
+				break;
+			}
+		}
+	}
+	up_read(&g_df_sem);
+
+	if (hidden)
+		atomic64_inc(&g_hit_filter);
+	return hidden;
 }
 
 bool df_should_hide_vma(struct vm_area_struct *vma)
@@ -1617,46 +1820,71 @@ bool df_kernfs_should_filter_child(struct kernfs_node *parent, struct kernfs_nod
 
 /* ==================== path rules & property redirection ==================== */
 
-#define DF_MAX_VFS_RESOLVE_PIDS	32U
-static DEFINE_SPINLOCK(g_df_vfs_res_lock);
-static pid_t g_df_vfs_res_pids[DF_MAX_VFS_RESOLVE_PIDS];
+#define DF_VFS_RES_BUCKETS	16U
+#define DF_VFS_RES_BUCKET_SLOTS	32U
+
+struct df_vfs_res_bucket {
+	spinlock_t lock;
+	pid_t pids[DF_VFS_RES_BUCKET_SLOTS];
+};
+
+#define DF_VFS_RES_BUCKET_INIT(n) \
+	{ .lock = __SPIN_LOCK_UNLOCKED(g_df_vfs_res_buckets[n].lock) }
+
+static struct df_vfs_res_bucket g_df_vfs_res_buckets[DF_VFS_RES_BUCKETS] = {
+	DF_VFS_RES_BUCKET_INIT(0),  DF_VFS_RES_BUCKET_INIT(1),
+	DF_VFS_RES_BUCKET_INIT(2),  DF_VFS_RES_BUCKET_INIT(3),
+	DF_VFS_RES_BUCKET_INIT(4),  DF_VFS_RES_BUCKET_INIT(5),
+	DF_VFS_RES_BUCKET_INIT(6),  DF_VFS_RES_BUCKET_INIT(7),
+	DF_VFS_RES_BUCKET_INIT(8),  DF_VFS_RES_BUCKET_INIT(9),
+	DF_VFS_RES_BUCKET_INIT(10), DF_VFS_RES_BUCKET_INIT(11),
+	DF_VFS_RES_BUCKET_INIT(12), DF_VFS_RES_BUCKET_INIT(13),
+	DF_VFS_RES_BUCKET_INIT(14), DF_VFS_RES_BUCKET_INIT(15),
+};
+
+static inline u32 df_vfs_res_bucket_idx(pid_t pid)
+{
+	return ((u32)pid * 2654435761U) >> 28;
+}
 
 static bool df_resolve_vfs_enter(pid_t pid)
 {
+	struct df_vfs_res_bucket *bk = &g_df_vfs_res_buckets[df_vfs_res_bucket_idx(pid)];
 	unsigned long flags;
-	u32 i, free_slot = DF_MAX_VFS_RESOLVE_PIDS;
+	u32 i, free_slot = DF_VFS_RES_BUCKET_SLOTS;
 	bool ok = false;
 
-	spin_lock_irqsave(&g_df_vfs_res_lock, flags);
-	for (i = 0; i < DF_MAX_VFS_RESOLVE_PIDS; i++) {
-		if (g_df_vfs_res_pids[i] == pid) {
-			spin_unlock_irqrestore(&g_df_vfs_res_lock, flags);
+	spin_lock_irqsave(&bk->lock, flags);
+	for (i = 0; i < DF_VFS_RES_BUCKET_SLOTS; i++) {
+		if (bk->pids[i] == pid) {
+			spin_unlock_irqrestore(&bk->lock, flags);
 			return false;
 		}
-		if (free_slot == DF_MAX_VFS_RESOLVE_PIDS && g_df_vfs_res_pids[i] == 0)
+		if (free_slot == DF_VFS_RES_BUCKET_SLOTS && bk->pids[i] == 0)
 			free_slot = i;
 	}
-	if (free_slot < DF_MAX_VFS_RESOLVE_PIDS) {
-		g_df_vfs_res_pids[free_slot] = pid;
+	if (free_slot < DF_VFS_RES_BUCKET_SLOTS) {
+		bk->pids[free_slot] = pid;
 		ok = true;
 	}
-	spin_unlock_irqrestore(&g_df_vfs_res_lock, flags);
+	spin_unlock_irqrestore(&bk->lock, flags);
 	return ok;
 }
 
 static void df_resolve_vfs_exit(pid_t pid)
 {
+	struct df_vfs_res_bucket *bk = &g_df_vfs_res_buckets[df_vfs_res_bucket_idx(pid)];
 	unsigned long flags;
 	u32 i;
 
-	spin_lock_irqsave(&g_df_vfs_res_lock, flags);
-	for (i = 0; i < DF_MAX_VFS_RESOLVE_PIDS; i++) {
-		if (g_df_vfs_res_pids[i] == pid) {
-			g_df_vfs_res_pids[i] = 0;
+	spin_lock_irqsave(&bk->lock, flags);
+	for (i = 0; i < DF_VFS_RES_BUCKET_SLOTS; i++) {
+		if (bk->pids[i] == pid) {
+			bk->pids[i] = 0;
 			break;
 		}
 	}
-	spin_unlock_irqrestore(&g_df_vfs_res_lock, flags);
+	spin_unlock_irqrestore(&bk->lock, flags);
 }
 
 /* Lexically canonicalize absolute path: collapse '//', '/./', and resolve '/../'.
@@ -1733,10 +1961,17 @@ static const char *df_norm_path(const char *in, char *buf, size_t bsz, size_t *o
 	return buf;
 }
 
+#define DF_BASE_PROP_DIR   (1U << 0)
+#define DF_BASE_REDIR_DST  (1U << 1)
+
 /* Resolve relative (dfd, rel) or absolute path to canonical form without large stack buffers.
- * If *alloc_out is non-NULL, caller must kfree(*alloc_out). */
+ * If *alloc_out is non-NULL, caller must kfree(*alloc_out).
+ * If base_flags_out is non-NULL, sets DF_BASE_PROP_DIR when path_str is relative and
+ * dfd/pwd resolves to g_prop_dir, and DF_BASE_REDIR_DST when dfd/pwd is at/under a
+ * registered g_file_redirs[].dst directory. */
 static const char *df_resolve_at_path(int dfd, const char *path_str,
-				      char **alloc_out, size_t *out_len)
+				      char **alloc_out, size_t *out_len,
+				      unsigned int *base_flags_out)
 {
 	char *out_buf = NULL, *dp_buf = NULL, *joined = NULL, *base;
 	const char *res;
@@ -1745,6 +1980,8 @@ static const char *df_resolve_at_path(int dfd, const char *path_str,
 	*alloc_out = NULL;
 	if (out_len)
 		*out_len = 0;
+	if (base_flags_out)
+		*base_flags_out = 0;
 	if (!path_str || !path_str[0])
 		return NULL;
 
@@ -1806,6 +2043,19 @@ static const char *df_resolve_at_path(int dfd, const char *path_str,
 	}
 
 	base_len = strlen(base);
+	while (base_len > 1 && base[base_len - 1] == '/')
+		base_len--;
+	if (base_flags_out &&
+	    (READ_ONCE(g_prop_dir_len) > 0 || READ_ONCE(g_file_redir_count) > 0)) {
+		down_read(&g_df_sem);
+		if (g_prop_dir_len > 0 && base_len == (size_t)g_prop_dir_len &&
+		    memcmp(base, g_prop_dir, base_len) == 0)
+			*base_flags_out |= DF_BASE_PROP_DIR;
+		if (df_is_file_redir_dst_locked(base, base_len))
+			*base_flags_out |= DF_BASE_REDIR_DST;
+		up_read(&g_df_sem);
+	}
+
 	path_len = strlen(path_str);
 	if (base_len > PATH_MAX || path_len > PATH_MAX) {
 		kfree(dp_buf);
@@ -1853,6 +2103,7 @@ static const char *df_resolve_at_path(int dfd, const char *path_str,
 /* Resolve symlinks and symlink/'..' traversal via VFS lookup to real canonical path.
  * Only called in sleepable syscall entry with no locks held; caller must kfree(*alloc_out). */
 static const char *df_resolve_vfs_path(int dfd, const char *path_str,
+				       unsigned int lookup_flags,
 				       char **alloc_out, size_t *out_len)
 {
 	struct path p;
@@ -1878,7 +2129,7 @@ static const char *df_resolve_vfs_path(int dfd, const char *path_str,
 		if (IS_ERR(fn)) {
 			err = PTR_ERR(fn);
 		} else {
-			err = filename_lookup(dfd, fn, LOOKUP_FOLLOW, &p, NULL);
+			err = filename_lookup(dfd, fn, lookup_flags, &p, NULL);
 			putname(fn);
 		}
 	}
@@ -1905,7 +2156,107 @@ static const char *df_resolve_vfs_path(int dfd, const char *path_str,
 	return dp;
 }
 
-static bool df_should_filter_path_resolved(const char *np, size_t plen)
+#define DF_FLT_ALLOW_PROP_CHILD   (1U << 0)
+#define DF_FLT_ALLOW_PROC_BACKING (1U << 1)
+#define DF_FLT_ALLOW_REDIR_CHILD  (1U << 2)
+
+static bool df_is_prop_vf_rest(const char *rest, size_t rlen)
+{
+	return rlen >= 3 && memcmp(rest, "_vf", 3) == 0 &&
+	       (rlen == 3 || rest[3] == '/');
+}
+
+/* Return true if relative path never escapes above its starting directory via '..'. */
+static bool df_resolve_rel_within_base(const char *rel)
+{
+	int depth = 0;
+	const char *p = rel;
+
+	if (!rel || rel[0] == '/')
+		return false;
+	while (*p) {
+		const char *seg;
+		size_t slen;
+
+		while (*p == '/')
+			p++;
+		if (!*p)
+			break;
+		seg = p;
+		while (*p && *p != '/')
+			p++;
+		slen = (size_t)(p - seg);
+		if (slen == 1 && seg[0] == '.')
+			continue;
+		if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
+			depth--;
+			if (depth < 0)
+				return false;
+		} else {
+			depth++;
+		}
+	}
+	return true;
+}
+
+static bool df_is_proc_digits_seg(const char *s, size_t len)
+{
+	size_t i;
+
+	if (!len)
+		return false;
+	for (i = 0; i < len; i++) {
+		if (s[i] < '0' || s[i] > '9')
+			return false;
+	}
+	return true;
+}
+
+/* Match exact procfs magic symlinks to an already-open fd/cwd/VMA:
+ *   /proc/<pid|self|thread-self>[/task/<tid>]/(cwd | fd/<n> | map_files/<range>)
+ * Never matches /proc/.../root/... or deeper traversals like /proc/self/cwd/_vf. */
+static bool df_is_proc_magic_fd_link(const char *np, size_t plen)
+{
+	const char *p, *end, *sl;
+	size_t seglen;
+
+	if (!np || plen < 11 || memcmp(np, "/proc/", 6) != 0)
+		return false;
+	p = np + 6;
+	end = np + plen;
+
+	sl = memchr(p, '/', (size_t)(end - p));
+	if (!sl)
+		return false;
+	seglen = (size_t)(sl - p);
+	if (!((seglen == 4 && memcmp(p, "self", 4) == 0) ||
+	      (seglen == 11 && memcmp(p, "thread-self", 11) == 0) ||
+	      df_is_proc_digits_seg(p, seglen)))
+		return false;
+	p = sl + 1;
+
+	if ((size_t)(end - p) > 5 && memcmp(p, "task/", 5) == 0) {
+		p += 5;
+		sl = memchr(p, '/', (size_t)(end - p));
+		if (!sl)
+			return false;
+		if (!df_is_proc_digits_seg(p, (size_t)(sl - p)))
+			return false;
+		p = sl + 1;
+	}
+
+	seglen = (size_t)(end - p);
+	if (seglen == 3 && memcmp(p, "cwd", 3) == 0)
+		return true;
+	if (seglen > 3 && memcmp(p, "fd/", 3) == 0)
+		return df_is_proc_digits_seg(p + 3, seglen - 3);
+	if (seglen > 10 && memcmp(p, "map_files/", 10) == 0)
+		return memchr(p + 10, '/', seglen - 10) == NULL;
+	return false;
+}
+
+static bool df_should_filter_path_resolved(const char *np, size_t plen,
+					   unsigned int filter_flags)
 {
 	u32 cores, i;
 	bool filtered = false;
@@ -1921,8 +2272,32 @@ static bool df_should_filter_path_resolved(const char *np, size_t plen)
 		return true;
 	}
 
+	if (plen >= DF_PROP_ORIG_LEN + 3 &&
+	    memcmp(np, DF_PROP_ORIG_PREFIX, DF_PROP_ORIG_LEN) == 0 &&
+	    df_is_prop_vf_rest(np + DF_PROP_ORIG_LEN, plen - DF_PROP_ORIG_LEN)) {
+		atomic64_inc(&g_hit_filter);
+		return true;
+	}
+
 	down_read(&g_df_sem);
-	for (i = 0; i < g_path_rule_count; i++) {
+	if (g_prop_dir_len > 0 && plen >= (size_t)g_prop_dir_len &&
+	    memcmp(np, g_prop_dir, g_prop_dir_len) == 0 &&
+	    (plen == (size_t)g_prop_dir_len || np[g_prop_dir_len] == '/')) {
+		if (filter_flags & DF_FLT_ALLOW_PROC_BACKING) {
+			/* Procfs magic link to virtualized fd/cwd/VMA; do_proc_readlink rewrites it */
+		} else if (filter_flags & DF_FLT_ALLOW_REDIR_CHILD) {
+			if (!df_is_file_redir_dst_locked(np, plen))
+				filtered = true;
+		} else if (filter_flags & DF_FLT_ALLOW_PROP_CHILD) {
+			if (plen > (size_t)g_prop_dir_len + 1 &&
+			    df_is_prop_vf_rest(np + g_prop_dir_len + 1,
+					       plen - (size_t)g_prop_dir_len - 1))
+				filtered = true;
+		} else {
+			filtered = true;
+		}
+	}
+	for (i = 0; !filtered && i < g_path_rule_count; i++) {
 		u16 rlen = g_path_rule_lens[i];
 		if (rlen > 0 && plen >= rlen &&
 		    memcmp(np, g_path_rules[i], rlen) == 0 &&
@@ -1943,24 +2318,36 @@ bool df_should_filter_path_at(int dfd, const char *path_str)
 	char *lex_alloc = NULL, *vfs_alloc = NULL;
 	const char *np, *vp;
 	size_t plen = 0, vlen = 0;
+	unsigned int base_flags = 0;
+	unsigned int lex_flags = 0, vfs_flags;
 	bool filtered = false;
 
 	if (!path_str || !path_str[0] || !df_is_target_uid_current())
 		return false;
 	if (!READ_ONCE(g_target_cpu_cores) && !READ_ONCE(g_net_hide_enabled) &&
-	    !READ_ONCE(g_path_rule_count))
+	    !READ_ONCE(g_path_rule_count) && !READ_ONCE(g_prop_dir_len))
 		return false;
 
-	np = df_resolve_at_path(dfd, path_str, &lex_alloc, &plen);
-	if (np && np[0] == '/' && df_should_filter_path_resolved(np, plen)) {
+	np = df_resolve_at_path(dfd, path_str, &lex_alloc, &plen, &base_flags);
+	if (base_flags && df_resolve_rel_within_base(path_str)) {
+		if (base_flags & DF_BASE_PROP_DIR)
+			lex_flags |= DF_FLT_ALLOW_PROP_CHILD;
+		if (base_flags & DF_BASE_REDIR_DST)
+			lex_flags |= DF_FLT_ALLOW_REDIR_CHILD;
+	}
+	if (np && np[0] == '/' && df_should_filter_path_resolved(np, plen, lex_flags)) {
 		kfree(lex_alloc);
 		return true;
 	}
 
-	vp = df_resolve_vfs_path(dfd, path_str, &vfs_alloc, &vlen);
+	vfs_flags = lex_flags;
+	if (np && df_is_proc_magic_fd_link(np, plen))
+		vfs_flags |= DF_FLT_ALLOW_PROC_BACKING;
+
+	vp = df_resolve_vfs_path(dfd, path_str, LOOKUP_FOLLOW, &vfs_alloc, &vlen);
 	if (vp && vp[0] == '/' &&
 	    (!np || vlen != plen || memcmp(vp, np, vlen) != 0)) {
-		filtered = df_should_filter_path_resolved(vp, vlen);
+		filtered = df_should_filter_path_resolved(vp, vlen, vfs_flags);
 	}
 	kfree(vfs_alloc);
 	kfree(lex_alloc);
@@ -1970,6 +2357,60 @@ bool df_should_filter_path_at(int dfd, const char *path_str)
 bool df_should_filter_path_name(const char *path_str)
 {
 	return df_should_filter_path_at(AT_FDCWD, path_str);
+}
+
+static bool df_is_file_redir_src_resolved(const char *np, size_t plen)
+{
+	u32 i;
+	bool matched = false;
+
+	if (!np || !plen || !READ_ONCE(g_file_redir_count))
+		return false;
+
+	down_read(&g_df_sem);
+	if (g_file_redirs && g_file_redir_count > 0) {
+		for (i = 0; i < g_file_redir_count; i++) {
+			u16 slen = g_file_redirs[i].src_len;
+
+			if (plen >= slen &&
+			    memcmp(np, g_file_redirs[i].src, slen) == 0 &&
+			    (plen == slen || np[slen] == '/')) {
+				matched = true;
+				break;
+			}
+		}
+	}
+	up_read(&g_df_sem);
+	return matched;
+}
+
+bool df_is_file_redir_src_at(int dfd, const char *path_str)
+{
+	char *lex_alloc = NULL, *vfs_alloc = NULL;
+	const char *np, *vp;
+	size_t plen = 0, vlen = 0;
+	bool matched = false;
+
+	if (!path_str || !path_str[0] || !df_is_target_uid_current())
+		return false;
+	if (!READ_ONCE(g_file_redir_count))
+		return false;
+
+	np = df_resolve_at_path(dfd, path_str, &lex_alloc, &plen, NULL);
+	if (np && np[0] == '/' && df_is_file_redir_src_resolved(np, plen)) {
+		kfree(lex_alloc);
+		return true;
+	}
+
+	/* Resolve parent symlinks without following the final symlink component */
+	vp = df_resolve_vfs_path(dfd, path_str, 0, &vfs_alloc, &vlen);
+	if (vp && vp[0] == '/' &&
+	    (!np || vlen != plen || memcmp(vp, np, vlen) != 0)) {
+		matched = df_is_file_redir_src_resolved(vp, vlen);
+	}
+	kfree(vfs_alloc);
+	kfree(lex_alloc);
+	return matched;
 }
 
 static struct filename *df_maybe_redirect_prop_resolved(const char *np, size_t orig_len,
@@ -2009,6 +2450,8 @@ static struct filename *df_maybe_redirect_prop_resolved(const char *np, size_t o
 		if (!*rest)
 			return NULL;
 		rest_len = orig_len - DF_PROP_ORIG_LEN;
+		if (df_is_prop_vf_rest(rest, rest_len))
+			return NULL;
 
 		down_read(&g_df_sem);
 		if (g_prop_dir_len > 0 &&
@@ -2097,7 +2540,7 @@ struct filename *df_maybe_redirect_prop_at(int dfd, const char *orig_name)
 	if (!READ_ONCE(g_prop_dir_len) && (!is_target || !READ_ONCE(g_file_redir_count)))
 		return NULL;
 
-	np = df_resolve_at_path(dfd, orig_name, &lex_alloc, &orig_len);
+	np = df_resolve_at_path(dfd, orig_name, &lex_alloc, &orig_len, NULL);
 	if (np && np[0] == '/') {
 		fn = df_maybe_redirect_prop_resolved(np, orig_len, is_target);
 		if (fn) {
@@ -2106,7 +2549,7 @@ struct filename *df_maybe_redirect_prop_at(int dfd, const char *orig_name)
 		}
 	}
 
-	vp = df_resolve_vfs_path(dfd, orig_name, &vfs_alloc, &vlen);
+	vp = df_resolve_vfs_path(dfd, orig_name, LOOKUP_FOLLOW, &vfs_alloc, &vlen);
 	if (vp && vp[0] == '/' &&
 	    (!np || vlen != orig_len || memcmp(vp, np, vlen) != 0)) {
 		fn = df_maybe_redirect_prop_resolved(vp, vlen, is_target);
@@ -2114,6 +2557,78 @@ struct filename *df_maybe_redirect_prop_at(int dfd, const char *orig_name)
 	kfree(vfs_alloc);
 	kfree(lex_alloc);
 	return fn;
+}
+
+/* Combined path filter + property/file redirect in a single lexical + VFS pass.
+ * Returns -ENOENT if the path must be hidden; 0 otherwise with *alt_out set if redirected. */
+int df_check_open_path_at(int dfd, const char *orig_name, struct filename **alt_out)
+{
+	char *lex_alloc = NULL, *vfs_alloc = NULL;
+	const char *np, *vp;
+	size_t plen = 0, vlen = 0;
+	bool is_target, is_prop_redir, need_filter, need_redir;
+	unsigned int base_flags = 0;
+	unsigned int lex_flags = 0, vfs_flags;
+
+	if (alt_out)
+		*alt_out = NULL;
+	if (!orig_name || !orig_name[0])
+		return 0;
+
+	is_target = df_is_target_uid_current();
+	is_prop_redir = is_target || df_is_prop_redir_current();
+	if (!is_prop_redir)
+		return 0;
+
+	need_filter = is_target &&
+		      (READ_ONCE(g_target_cpu_cores) || READ_ONCE(g_net_hide_enabled) ||
+		       READ_ONCE(g_path_rule_count) || READ_ONCE(g_prop_dir_len));
+	need_redir = READ_ONCE(g_prop_dir_len) ||
+		     (is_target && READ_ONCE(g_file_redir_count));
+	if (!need_filter && !need_redir)
+		return 0;
+
+	np = df_resolve_at_path(dfd, orig_name, &lex_alloc, &plen, &base_flags);
+	if (base_flags && df_resolve_rel_within_base(orig_name)) {
+		if (base_flags & DF_BASE_PROP_DIR)
+			lex_flags |= DF_FLT_ALLOW_PROP_CHILD;
+		if (base_flags & DF_BASE_REDIR_DST)
+			lex_flags |= DF_FLT_ALLOW_REDIR_CHILD;
+	}
+	if (np && np[0] == '/') {
+		if (need_filter && df_should_filter_path_resolved(np, plen, lex_flags)) {
+			kfree(lex_alloc);
+			return -ENOENT;
+		}
+		if (need_redir && alt_out) {
+			struct filename *fn = df_maybe_redirect_prop_resolved(np, plen, is_target);
+
+			if (fn) {
+				*alt_out = fn;
+				kfree(lex_alloc);
+				return 0;
+			}
+		}
+	}
+
+	vfs_flags = lex_flags;
+	if (np && df_is_proc_magic_fd_link(np, plen))
+		vfs_flags |= DF_FLT_ALLOW_PROC_BACKING;
+
+	vp = df_resolve_vfs_path(dfd, orig_name, LOOKUP_FOLLOW, &vfs_alloc, &vlen);
+	if (vp && vp[0] == '/' &&
+	    (!np || vlen != plen || memcmp(vp, np, vlen) != 0)) {
+		if (need_filter && df_should_filter_path_resolved(vp, vlen, vfs_flags)) {
+			kfree(vfs_alloc);
+			kfree(lex_alloc);
+			return -ENOENT;
+		}
+		if (need_redir && alt_out)
+			*alt_out = df_maybe_redirect_prop_resolved(vp, vlen, is_target);
+	}
+	kfree(vfs_alloc);
+	kfree(lex_alloc);
+	return 0;
 }
 
 struct filename *df_maybe_redirect_prop_name(const char *orig_name)
@@ -2170,15 +2685,28 @@ bool df_rewrite_prop_path_buf(const char *in_path, char *out_buf, size_t out_sz)
 		}
 	}
 	if (!rewritten && g_prop_dir_len > 0 &&
+	    (match_len == (size_t)g_prop_dir_len ||
+	     (match_len == (size_t)g_prop_dir_len + 1 && in_path[g_prop_dir_len] == '/')) &&
+	    memcmp(in_path, g_prop_dir, g_prop_dir_len) == 0) {
+		if (DF_PROP_ORIG_LEN <= out_sz) {
+			memcpy(out_buf, DF_PROP_ORIG_PREFIX, DF_PROP_ORIG_LEN - 1);
+			out_buf[DF_PROP_ORIG_LEN - 1] = '\0';
+			rewritten = true;
+		}
+	} else if (!rewritten && g_prop_dir_len > 0 &&
 	    match_len > (size_t)g_prop_dir_len + 1 &&
 	    memcmp(in_path, g_prop_dir, g_prop_dir_len) == 0 &&
 	    in_path[g_prop_dir_len] == '/') {
 		const char *rest = in_path + g_prop_dir_len + 1;
 		size_t rlen = match_len - (size_t)g_prop_dir_len - 1;
 
-		/* Never rewrite internal _vf paths into /dev/__properties__/_vf/... */
-		if (!(rlen >= 3 && memcmp(rest, "_vf", 3) == 0 && (rlen == 3 || rest[3] == '/')) &&
-		    DF_PROP_ORIG_LEN + rlen + 1 <= out_sz) {
+		/* Never leak internal _vf paths; fall back to /dev/null if redir rule was cleared */
+		if (df_is_prop_vf_rest(rest, rlen)) {
+			if (is_target && out_sz >= 10) {
+				memcpy(out_buf, "/dev/null", 10);
+				rewritten = true;
+			}
+		} else if (DF_PROP_ORIG_LEN + rlen + 1 <= out_sz) {
 			memcpy(out_buf, DF_PROP_ORIG_PREFIX, DF_PROP_ORIG_LEN);
 			memcpy(out_buf + DF_PROP_ORIG_LEN, rest, rlen);
 			out_buf[DF_PROP_ORIG_LEN + rlen] = '\0';
@@ -2189,10 +2717,38 @@ bool df_rewrite_prop_path_buf(const char *in_path, char *out_buf, size_t out_sz)
 	return rewritten;
 }
 
+int df_rewrite_prop_path_dup(const char *in_path, char **out_buf, size_t *out_len)
+{
+	char *buf;
+
+	if (out_buf)
+		*out_buf = NULL;
+	if (out_len)
+		*out_len = 0;
+	if (!in_path || !out_buf || !df_is_prop_redir_current())
+		return 0;
+	if (!READ_ONCE(g_prop_dir_len) && !READ_ONCE(g_file_redir_count))
+		return 0;
+
+	buf = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	if (!df_rewrite_prop_path_buf(in_path, buf, PATH_MAX)) {
+		kfree(buf);
+		return 0;
+	}
+	*out_buf = buf;
+	if (out_len)
+		*out_len = strlen(buf);
+	return 1;
+}
+
 bool df_seq_file_path_prop(struct seq_file *m, struct file *file)
 {
-	char *tmp, *p;
-	char rewritten[256];
+	char *tmp, *p, *rewritten;
+	char fallback[256];
+	char *dst;
+	size_t dst_sz;
 	bool ok = false;
 
 	if (!m || !file || !df_is_prop_redir_current())
@@ -2205,11 +2761,16 @@ bool df_seq_file_path_prop(struct seq_file *m, struct file *file)
 	if (!tmp)
 		return false;
 
+	rewritten = kmalloc(PATH_MAX, GFP_KERNEL);
+	dst = rewritten ? rewritten : fallback;
+	dst_sz = rewritten ? PATH_MAX : sizeof(fallback);
+
 	p = d_path(&file->f_path, tmp, PATH_MAX);
-	if (!IS_ERR(p) && df_rewrite_prop_path_buf(p, rewritten, sizeof(rewritten))) {
-		seq_puts(m, rewritten);
+	if (!IS_ERR(p) && df_rewrite_prop_path_buf(p, dst, dst_sz)) {
+		seq_puts(m, dst);
 		ok = true;
 	}
+	kfree(rewritten);
 	kfree(tmp);
 	return ok;
 }
@@ -2223,7 +2784,7 @@ struct df_vma_remap_item {
 	char base[160];
 };
 
-static void df_remap_prop_vmas_current(void)
+static void df_remap_prop_vmas_current(bool allow_mt)
 {
 	struct mm_struct *mm = current->mm;
 	struct df_vma_remap_item *items;
@@ -2234,6 +2795,8 @@ static void df_remap_prop_vmas_current(void)
 	u32 cnt = 0, i, remapped = 0;
 
 	if (!mm || !READ_ONCE(g_prop_dir_len))
+		return;
+	if (!allow_mt && get_nr_threads(current) > 1)
 		return;
 
 	down_read(&g_df_sem);
@@ -2267,24 +2830,29 @@ static void df_remap_prop_vmas_current(void)
 				break;
 			if (!vma->vm_file)
 				continue;
-			/* Only remap read-only shared Bionic property areas */
-			if ((vma->vm_flags & VM_WRITE) || !(vma->vm_flags & VM_SHARED))
+			/* Only remap read-only shared Bionic property areas (O_RDONLY MAP_SHARED clears VM_SHARED, keeping VM_MAYSHARE) */
+			if ((vma->vm_flags & VM_WRITE) || !(vma->vm_flags & VM_MAYSHARE))
 				continue;
 
 			p = d_path(&vma->vm_file->f_path, path_buf, PATH_MAX);
 			if (IS_ERR(p) || strncmp(p, DF_PROP_ORIG_PREFIX, DF_PROP_ORIG_LEN) != 0)
 				continue;
 			base = p + DF_PROP_ORIG_LEN;
-			if (!*base || strchr(base, '/') || strstr(base, ".."))
-				continue;
 			blen = strlen(base);
-			if (blen >= sizeof(items[cnt].base))
+			if (blen > 10 && memcmp(base + blen - 10, " (deleted)", 10) == 0)
+				blen -= 10;
+			if (!blen || blen >= sizeof(items[cnt].base))
+				continue;
+			if (df_is_prop_vf_rest(base, blen))
+				continue;
+			memcpy(items[cnt].base, base, blen);
+			items[cnt].base[blen] = '\0';
+			if (strchr(items[cnt].base, '/') || strstr(items[cnt].base, ".."))
 				continue;
 
 			items[cnt].start = vma->vm_start;
 			items[cnt].len = vma->vm_end - vma->vm_start;
 			items[cnt].pgoff = vma->vm_pgoff;
-			memcpy(items[cnt].base, base, blen + 1);
 			cnt++;
 		}
 	}
@@ -2293,22 +2861,77 @@ static void df_remap_prop_vmas_current(void)
 	for (i = 0; i < cnt; i++) {
 		char alt[DF_MAX_PROP_DIR_LEN + 164];
 		struct file *f;
-		unsigned long res;
+		loff_t fsz;
+		u64 off_bytes, req_bytes;
+		size_t base_len = strlen(items[i].base);
+		unsigned long populate = 0;
+		unsigned long res = 0;
+		LIST_HEAD(uf);
 
-		if ((size_t)prop_dir_len + 1 + strlen(items[i].base) + 1 >= sizeof(alt))
+		if ((size_t)prop_dir_len + 1 + base_len + 1 >= sizeof(alt))
 			continue;
 		snprintf(alt, sizeof(alt), "%s/%s", prop_dir, items[i].base);
 
 		f = filp_open(alt, O_RDONLY, 0);
 		if (IS_ERR(f))
 			continue;
-		if (i_size_read(file_inode(f)) > 0) {
-			res = vm_mmap(f, items[i].start, items[i].len,
-				      PROT_READ, MAP_SHARED | MAP_FIXED,
-				      items[i].pgoff << PAGE_SHIFT);
-			if (!IS_ERR_VALUE(res))
-				remapped++;
+
+		fsz = i_size_read(file_inode(f));
+		off_bytes = (u64)items[i].pgoff << PAGE_SHIFT;
+		req_bytes = off_bytes + (u64)items[i].len;
+
+		if (items[i].pgoff > (ULONG_MAX >> PAGE_SHIFT) ||
+		    req_bytes < off_bytes ||
+		    fsz <= 0 ||
+		    (u64)fsz > (U64_MAX - PAGE_SIZE + 1) ||
+		    PAGE_ALIGN((u64)fsz) < req_bytes) {
+			fput(f);
+			continue;
 		}
+
+		if (security_mmap_file(f, PROT_READ, MAP_SHARED | MAP_FIXED)) {
+			fput(f);
+			continue;
+		}
+
+		if (mmap_write_lock_killable(mm)) {
+			fput(f);
+			break;
+		}
+
+		/* Re-verify VMA identity under mmap_write_lock to prevent MAP_FIXED TOCTOU */
+		vma = find_vma(mm, items[i].start);
+		if (vma &&
+		    vma->vm_start == items[i].start &&
+		    vma->vm_end == items[i].start + items[i].len &&
+		    vma->vm_pgoff == items[i].pgoff &&
+		    vma->vm_file &&
+		    !(vma->vm_flags & VM_WRITE) &&
+		    (vma->vm_flags & VM_MAYSHARE)) {
+			char *p = d_path(&vma->vm_file->f_path, path_buf, PATH_MAX);
+
+			if (!IS_ERR(p) && strncmp(p, DF_PROP_ORIG_PREFIX, DF_PROP_ORIG_LEN) == 0) {
+				const char *cur_base = p + DF_PROP_ORIG_LEN;
+				size_t cur_blen = strlen(cur_base);
+
+				if (cur_blen > 10 &&
+				    memcmp(cur_base + cur_blen - 10, " (deleted)", 10) == 0)
+					cur_blen -= 10;
+				if (cur_blen == base_len &&
+				    memcmp(cur_base, items[i].base, cur_blen) == 0) {
+					res = do_mmap(f, items[i].start, items[i].len,
+						      PROT_READ, MAP_SHARED | MAP_FIXED,
+						      items[i].pgoff, &populate, &uf);
+					if (!IS_ERR_VALUE(res))
+						remapped++;
+				}
+			}
+		}
+
+		mmap_write_unlock(mm);
+		userfaultfd_unmap_complete(mm, &uf);
+		if (populate && !IS_ERR_VALUE(res))
+			mm_populate(res, populate);
 		fput(f);
 	}
 
@@ -2319,17 +2942,102 @@ static void df_remap_prop_vmas_current(void)
 	kfree(path_buf);
 }
 
+#define DF_VVAR_ZAP_BATCH	256U
+
+static bool df_is_target_task_rcu(struct task_struct *p)
+{
+	const struct cred *cred;
+	struct df_uid_table *tbl;
+	struct df_pid_table *ptbl;
+	uid_t uid;
+	u32 i, tgid;
+
+	if (!p || !static_branch_unlikely(&df_enabled_key))
+		return false;
+
+	cred = __task_cred(p);
+	if (!cred)
+		return false;
+	uid = from_kuid_munged(&init_user_ns, cred->uid);
+	if (uid < 10000U)
+		return false;
+
+	if (uid >= 99000U && uid <= 99999U &&
+	    (READ_ONCE(g_v4_opts) & DF_V4_OPT_ISOLATED_SCOPE))
+		return true;
+
+	tbl = rcu_dereference(g_df_uids);
+	if (tbl) {
+		for (i = 0; i < tbl->count; i++) {
+			if (tbl->uids[i] == uid)
+				return true;
+		}
+	}
+	if (uid >= 99000U) {
+		ptbl = rcu_dereference(g_df_pids);
+		if (ptbl) {
+			tgid = (u32)task_tgid_nr(p);
+			for (i = 0; i < ptbl->count; i++) {
+				if (ptbl->entries[i].tgid == tgid &&
+				    ptbl->entries[i].uid == uid)
+					return true;
+			}
+		}
+	}
+	return false;
+}
+
+/* Zap vvar PTEs on already-running scoped tasks so next vDSO call faults in fallback page.
+ * Must be called strictly OUTSIDE g_df_sem and any non-sleepable lock. */
+static void df_zap_vvar_scoped_tasks(void)
+{
+	struct task_struct **tasks;
+	struct task_struct *p;
+	u32 cnt = 0, i;
+
+	if (!static_branch_unlikely(&df_enabled_key))
+		return;
+
+	tasks = kmalloc_array(DF_VVAR_ZAP_BATCH, sizeof(*tasks), GFP_KERNEL);
+	if (!tasks)
+		return;
+
+	rcu_read_lock();
+	for_each_process(p) {
+		if (cnt >= DF_VVAR_ZAP_BATCH)
+			break;
+		if ((p->flags & PF_KTHREAD) || !READ_ONCE(p->mm))
+			continue;
+		if (!df_is_target_task_rcu(p))
+			continue;
+		if (refcount_inc_not_zero(&p->usage))
+			tasks[cnt++] = p;
+	}
+	rcu_read_unlock();
+
+	for (i = 0; i < cnt; i++) {
+		struct mm_struct *mm = get_task_mm(tasks[i]);
+
+		if (mm) {
+			df_zap_vvar_vmas(mm);
+			mmput(mm);
+		}
+		put_task_struct(tasks[i]);
+	}
+	kfree(tasks);
+}
+
 void df_on_uid_change(void)
 {
 	if (!static_branch_unlikely(&df_enabled_key))
-		return;
-	if (!(READ_ONCE(g_v4_opts) & DF_V4_OPT_AUTO_VMA_REMAP))
 		return;
 	if (!thread_group_leader(current) || !current->mm)
 		return;
 	if (!df_is_target_uid_current())
 		return;
-	df_remap_prop_vmas_current();
+	df_zap_vvar_vmas(current->mm);
+	if (READ_ONCE(g_v4_opts) & DF_V4_OPT_AUTO_VMA_REMAP)
+		df_remap_prop_vmas_current(false);
 }
 
 void df_on_comm_change(const char *comm)
@@ -2349,7 +3057,7 @@ void df_on_comm_change(const char *comm)
 	    strcmp(comm, "com.android.set") != 0)
 		return;
 	if (df_add_prop_only_pid_current())
-		df_remap_prop_vmas_current();
+		df_remap_prop_vmas_current(true);
 }
 
 /* ==================== Root-only control channel ==================== */
@@ -2499,6 +3207,8 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 			return -EFAULT;
 		atomic_set(&g_df_desired_enabled, en ? 1 : 0);
 		df_sync_static_branches();
+		if (en)
+			df_zap_vvar_scoped_tasks();
 		return 0;
 	}
 
@@ -2536,6 +3246,7 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 		up_write(&g_df_sem);
 		if (otbl)
 			kfree_rcu(otbl, rcu);
+		df_zap_vvar_scoped_tasks();
 		return 0;
 	}
 
@@ -2904,6 +3615,7 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 		up_write(&g_df_sem);
 		if (otbl)
 			kfree_rcu(otbl, rcu);
+		df_zap_vvar_scoped_tasks();
 		return 0;
 	}
 
@@ -2947,6 +3659,8 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 		if (!arg || copy_from_user(&req, arg, sizeof(req)))
 			return -EFAULT;
 		WRITE_ONCE(g_v4_opts, req.flags);
+		if (req.flags & DF_V4_OPT_ISOLATED_SCOPE)
+			df_zap_vvar_scoped_tasks();
 		return 0;
 	}
 

@@ -5,6 +5,7 @@
 #ifdef __KERNEL__
 #include <linux/types.h>
 #include <linux/jump_label.h>
+#include <linux/ktime.h>
 #else
 #include <stdint.h>
 #ifdef __linux__
@@ -20,7 +21,7 @@ typedef uint8_t  __u8;
 /* Private control channel via sys_prctl (and legacy sys_reboot) */
 #define DF_CTRL_MAGIC1           0xDF158001U
 #define DF_CTRL_MAGIC2           0x20261225U
-#define DF_KERNEL_API_VERSION    0x0001000BU /* v5.10 */
+#define DF_KERNEL_API_VERSION    0x0001000CU /* v5.11 */
 
 /* Commands */
 #define DF_CMD_PING              0x01U
@@ -251,6 +252,8 @@ struct vm_area_struct;
 struct cpumask;
 struct super_block;
 struct inode;
+struct task_struct;
+struct mm_struct;
 
 extern struct static_key_false df_enabled_key;
 
@@ -262,10 +265,17 @@ void df_apply_uname(struct new_utsname *tmp);
 void df_apply_uts_sysctl(const char *procname, char *buf, size_t buf_sz);
 bool df_proc_version_show(struct seq_file *m);
 
-/* time / uptime / btime / boottime / /proc/stat */
+/* time / uptime / btime / boottime / /proc/stat / /proc/<pid>/stat / vDSO */
 void df_adjust_uptime(struct timespec64 *uptime, struct timespec64 *idle);
 void df_adjust_boottime_ts64(struct timespec64 *tp);
 u64  df_adjust_btime_sec(u64 btime_sec);
+u64  df_adjust_task_start_boottime_ns(const struct task_struct *task, u64 start_ns);
+ktime_t df_ktime_to_host(clockid_t clockid, ktime_t tim);
+#ifdef CONFIG_ARM64
+void df_zap_vvar_vmas(struct mm_struct *mm);
+#else
+static inline void df_zap_vvar_vmas(struct mm_struct *mm) {}
+#endif
 bool df_stat_skip_cpu(unsigned int cpu);
 void df_mask_cpumask_for_current(struct cpumask *mask);
 void df_stat_add_cpu_offset(unsigned int cpu, u64 *user, u64 *nice, u64 *system,
@@ -293,6 +303,11 @@ void df_apply_stat(const struct path *path, struct kstat *stat);
 unsigned long df_map_vma_ino(struct file *file, unsigned long orig_ino);
 unsigned long df_map_inode_ino(struct inode *inode, unsigned long orig_ino);
 u64  df_map_dirent_ino(struct super_block *sb, u64 orig_ino, unsigned int d_type);
+void df_getdents_init_dir(struct file *file, char **alloc_out,
+			  const char **dir_out, size_t *len_out);
+void df_getdents_free_dir(char *alloc);
+bool df_should_hide_dirent_name(const char *dir_path, size_t dir_len,
+				const char *name, int namlen);
 bool df_should_hide_vma(struct vm_area_struct *vma);
 
 /* Ring-0 VPN / tunnel netdev hiding */
@@ -308,9 +323,12 @@ bool df_kernfs_should_filter_child(struct kernfs_node *parent, struct kernfs_nod
 /* path filtering & /dev/__properties__ per-UID redirection */
 bool df_should_filter_path_name(const char *path_str);
 bool df_should_filter_path_at(int dfd, const char *path_str);
+bool df_is_file_redir_src_at(int dfd, const char *path_str);
+int  df_check_open_path_at(int dfd, const char *orig_name, struct filename **alt_out);
 struct filename *df_maybe_redirect_prop_name(const char *orig_name);
 struct filename *df_maybe_redirect_prop_at(int dfd, const char *orig_name);
 bool df_rewrite_prop_path_buf(const char *in_path, char *out_buf, size_t out_sz);
+int  df_rewrite_prop_path_dup(const char *in_path, char **out_buf, size_t *out_len);
 bool df_seq_file_path_prop(struct seq_file *m, struct file *file);
 
 /* v4 auto VMA remap & display-only process scope hooks */
