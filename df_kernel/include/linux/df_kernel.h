@@ -21,7 +21,7 @@ typedef uint8_t  __u8;
 /* Private control channel via sys_prctl (and legacy sys_reboot) */
 #define DF_CTRL_MAGIC1           0xDF158001U
 #define DF_CTRL_MAGIC2           0x20261225U
-#define DF_KERNEL_API_VERSION    0x0001000CU /* v5.11 */
+#define DF_KERNEL_API_VERSION    0x0001000DU /* v5.12 */
 
 /* Commands */
 #define DF_CMD_PING              0x01U
@@ -269,6 +269,7 @@ bool df_proc_version_show(struct seq_file *m);
 void df_adjust_uptime(struct timespec64 *uptime, struct timespec64 *idle);
 void df_adjust_boottime_ts64(struct timespec64 *tp);
 u64  df_adjust_btime_sec(u64 btime_sec);
+u64  df_adjust_jiffies_clock_t(u64 ticks);
 u64  df_adjust_task_start_boottime_ns(const struct task_struct *task, u64 start_ns);
 ktime_t df_ktime_to_host(clockid_t clockid, ktime_t tim);
 #ifdef CONFIG_ARM64

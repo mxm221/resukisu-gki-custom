@@ -171,7 +171,7 @@ typedef struct df_sha512_ctx_ {
 static int df_sha512_init(df_sha512_ctx * md);
 static int df_sha512_final(df_sha512_ctx * md, unsigned char *out);
 static int df_sha512_update(df_sha512_ctx * md, const unsigned char *in, size_t inlen);
-int df_sha512_oneshot(const unsigned char *message, size_t message_len, unsigned char *out);
+static int df_sha512_oneshot(const unsigned char *message, size_t message_len, unsigned char *out);
 
 #endif
 
@@ -3152,7 +3152,7 @@ static int df_sha512_update (df_sha512_ctx * md, const unsigned char *in, size_t
    @param out [out] The destination of the hash (64 bytes)
    @return 0 if successful
 */
-   int df_sha512_final(df_sha512_ctx * md, unsigned char *out)
+static int df_sha512_final(df_sha512_ctx * md, unsigned char *out)
    {
     int i;
 
@@ -3201,7 +3201,7 @@ for (i = 0; i < 8; i++) {
 return 0;
 }
 
-int df_sha512_oneshot(const unsigned char *message, size_t message_len, unsigned char *out)
+static int df_sha512_oneshot(const unsigned char *message, size_t message_len, unsigned char *out)
 {
     df_sha512_ctx ctx;
     int ret;
@@ -3352,7 +3352,7 @@ static void df_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
         0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U
     };
     uint8_t tail[128];
-    size_t i = 0, rem;
+    size_t i = 0, rem, total;
     uint64_t bits = (uint64_t)len * 8ULL;
     while (len - i >= 64) {
         df_sha256_transform(st, data + i);
@@ -3362,7 +3362,7 @@ static void df_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
     memset(tail, 0, sizeof(tail));
     if (rem) memcpy(tail, data + i, rem);
     tail[rem] = 0x80;
-    size_t total = (rem < 56) ? 64 : 128;
+    total = (rem < 56) ? 64 : 128;
     tail[total - 8] = (uint8_t)(bits >> 56);
     tail[total - 7] = (uint8_t)(bits >> 48);
     tail[total - 6] = (uint8_t)(bits >> 40);

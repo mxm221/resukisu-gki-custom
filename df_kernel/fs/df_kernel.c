@@ -15,6 +15,7 @@
 #include <linux/fs.h>
 #include <linux/fs_struct.h>
 #include <linux/init.h>
+#include <linux/jiffies.h>
 #include <linux/jump_label.h>
 #include <linux/kernel.h>
 #include <linux/kernfs.h>
@@ -527,6 +528,21 @@ u64 df_adjust_btime_sec(u64 btime_sec)
 	if (off > 0 && btime_sec > (u64)off)
 		return btime_sec - (u64)off;
 	return btime_sec;
+}
+
+u64 df_adjust_jiffies_clock_t(u64 ticks)
+{
+	s64 off;
+
+	if (!df_is_target_uid_current())
+		return ticks;
+
+	off = READ_ONCE(g_uptime_offset_sec);
+	if (off <= 0)
+		return ticks;
+	if (off > 315360000LL)
+		off = 315360000LL;
+	return ticks + (u64)off * (u64)USER_HZ;
 }
 
 u64 df_adjust_task_start_boottime_ns(const struct task_struct *task, u64 start_ns)
@@ -2784,7 +2800,7 @@ struct df_vma_remap_item {
 	char base[160];
 };
 
-static void df_remap_prop_vmas_current(bool allow_mt)
+static void df_remap_prop_vmas_current(void)
 {
 	struct mm_struct *mm = current->mm;
 	struct df_vma_remap_item *items;
@@ -2796,7 +2812,8 @@ static void df_remap_prop_vmas_current(bool allow_mt)
 
 	if (!mm || !READ_ONCE(g_prop_dir_len))
 		return;
-	if (!allow_mt && get_nr_threads(current) > 1)
+	/* Strictly single-threaded only: multi-threaded MAP_FIXED replacement can fault sibling threads */
+	if (get_nr_threads(current) != 1)
 		return;
 
 	down_read(&g_df_sem);
@@ -3043,7 +3060,7 @@ void df_on_uid_change(void)
 		return;
 	df_zap_vvar_vmas(current->mm);
 	if (READ_ONCE(g_v4_opts) & DF_V4_OPT_AUTO_VMA_REMAP)
-		df_remap_prop_vmas_current(false);
+		df_remap_prop_vmas_current();
 }
 
 void df_on_comm_change(const char *comm)
@@ -3063,7 +3080,7 @@ void df_on_comm_change(const char *comm)
 	    strcmp(comm, "com.android.set") != 0)
 		return;
 	if (df_add_prop_only_pid_current())
-		df_remap_prop_vmas_current(true);
+		df_remap_prop_vmas_current();
 }
 
 /* ==================== Root-only control channel ==================== */
@@ -3454,6 +3471,8 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 		while (dlen > 1 && req.dir[dlen - 1] == '/') {
 			req.dir[--dlen] = '\0';
 		}
+		if (dlen > 0 && (dlen <= 1 || req.dir[0] != '/'))
+			return -EINVAL;
 
 		down_write(&g_df_sem);
 		if (dlen == 0) {
@@ -3633,8 +3652,7 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 			return -EFAULT;
 		req.domainname[sizeof(req.domainname) - 1] = '\0';
 		down_write(&g_df_sem);
-		if (req.domainname[0])
-			strscpy(g_uname_domainname, req.domainname, sizeof(g_uname_domainname));
+		strscpy(g_uname_domainname, req.domainname, sizeof(g_uname_domainname));
 		WRITE_ONCE(g_anti_homo_ino_salt, req.ino_salt);
 		WRITE_ONCE(g_anti_homo_time_reduce_sec, req.time_reduce_sec);
 		WRITE_ONCE(g_anti_homo_time_nsec_salt, req.time_nsec_salt);
