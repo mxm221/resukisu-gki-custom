@@ -2576,8 +2576,11 @@ struct filename *df_maybe_redirect_prop_at(int dfd, const char *orig_name)
 }
 
 /* Combined path filter + property/file redirect in a single lexical + VFS pass.
+ * Respects LOOKUP_FOLLOW (and LOOKUP_NO_SYMLINKS) so lstat/open(O_NOFOLLOW)/faccessat2
+ * never dereference a final symlink component while still resolving parent directory symlinks.
  * Returns -ENOENT if the path must be hidden; 0 otherwise with *alt_out set if redirected. */
-int df_check_open_path_at(int dfd, const char *orig_name, struct filename **alt_out)
+int df_check_open_path_at(int dfd, const char *orig_name,
+			  unsigned int lookup_flags, struct filename **alt_out)
 {
 	char *lex_alloc = NULL, *vfs_alloc = NULL;
 	const char *np, *vp;
@@ -2585,6 +2588,7 @@ int df_check_open_path_at(int dfd, const char *orig_name, struct filename **alt_
 	bool is_target, is_prop_redir, need_filter, need_redir;
 	unsigned int base_flags = 0;
 	unsigned int lex_flags = 0, vfs_flags;
+	unsigned int vfs_lookup_flags = lookup_flags & (LOOKUP_FOLLOW | LOOKUP_NO_SYMLINKS);
 
 	if (alt_out)
 		*alt_out = NULL;
@@ -2631,7 +2635,7 @@ int df_check_open_path_at(int dfd, const char *orig_name, struct filename **alt_
 	if (np && df_is_proc_magic_fd_link(np, plen))
 		vfs_flags |= DF_FLT_ALLOW_PROC_BACKING;
 
-	vp = df_resolve_vfs_path(dfd, orig_name, LOOKUP_FOLLOW, &vfs_alloc, &vlen);
+	vp = df_resolve_vfs_path(dfd, orig_name, vfs_lookup_flags, &vfs_alloc, &vlen);
 	if (vp && vp[0] == '/' &&
 	    (!np || vlen != plen || memcmp(vp, np, vlen) != 0)) {
 		if (need_filter && df_should_filter_path_resolved(vp, vlen, vfs_flags)) {
@@ -3548,7 +3552,7 @@ int df_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user *
 			req->src[--slen] = '\0';
 		while (dlen > 1 && req->dst[dlen - 1] == '/')
 			req->dst[--dlen] = '\0';
-		if (slen == 0 || dlen == 0 || req->src[0] != '/' || req->dst[0] != '/') {
+		if (slen <= 1 || dlen <= 1 || req->src[0] != '/' || req->dst[0] != '/') {
 			kfree(req);
 			return -EINVAL;
 		}

@@ -325,7 +325,8 @@ bool df_kernfs_should_filter_child(struct kernfs_node *parent, struct kernfs_nod
 bool df_should_filter_path_name(const char *path_str);
 bool df_should_filter_path_at(int dfd, const char *path_str);
 bool df_is_file_redir_src_at(int dfd, const char *path_str);
-int  df_check_open_path_at(int dfd, const char *orig_name, struct filename **alt_out);
+int  df_check_open_path_at(int dfd, const char *orig_name,
+			   unsigned int lookup_flags, struct filename **alt_out);
 struct filename *df_maybe_redirect_prop_name(const char *orig_name);
 struct filename *df_maybe_redirect_prop_at(int dfd, const char *orig_name);
 bool df_rewrite_prop_path_buf(const char *in_path, char *out_buf, size_t out_sz);

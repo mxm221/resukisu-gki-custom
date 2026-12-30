@@ -2021,7 +2021,7 @@ def patch_fs_open(root: Path) -> list[str]:
         "orig_flow:\n"
         "\tif (!IS_ERR(fname)) {\n"
         "\t\tstruct filename *df_alt = NULL;\n\n"
-        "\t\tres = df_check_open_path_at(dfd, fname->name, &df_alt);\n"
+        "\t\tres = df_check_open_path_at(dfd, fname->name, lookup_flags, &df_alt);\n"
         "\t\tif (!res) {\n"
         "\t\t\tif (df_alt) {\n"
         "\t\t\t\tres = filename_lookup(dfd, df_alt, lookup_flags, &path, NULL);\n"
@@ -2043,7 +2043,7 @@ def patch_fs_open(root: Path) -> list[str]:
         "\t\tstruct filename *df_fn = getname_flags(filename, lookup_flags, NULL);\n\n"
         "\t\tif (!IS_ERR(df_fn)) {\n"
         "\t\t\tstruct filename *df_alt = NULL;\n\n"
-        "\t\t\tres = df_check_open_path_at(dfd, df_fn->name, &df_alt);\n"
+        "\t\t\tres = df_check_open_path_at(dfd, df_fn->name, lookup_flags, &df_alt);\n"
         "\t\t\tif (!res) {\n"
         "\t\t\t\tif (df_alt) {\n"
         "\t\t\t\t\tres = filename_lookup(dfd, df_alt, lookup_flags, &path, NULL);\n"
@@ -2094,7 +2094,7 @@ def patch_fs_open(root: Path) -> list[str]:
             "\t\tstruct filename *df_fn = getname_flags(filename, lookup_flags, NULL);\n\n"
             "\t\tif (!IS_ERR(df_fn)) {\n"
             "\t\t\tstruct filename *df_alt = NULL;\n\n"
-            "\t\t\terror = df_check_open_path_at(AT_FDCWD, df_fn->name, &df_alt);\n"
+            "\t\t\terror = df_check_open_path_at(AT_FDCWD, df_fn->name, lookup_flags, &df_alt);\n"
             "\t\t\tif (!error) {\n"
             "\t\t\t\tif (df_alt) {\n"
             "\t\t\t\t\terror = filename_lookup(AT_FDCWD, df_alt, lookup_flags, &path, NULL);\n"
@@ -2111,7 +2111,7 @@ def patch_fs_open(root: Path) -> list[str]:
             "\t\t}\n"
             "\t}"
         ),
-        "df_check_open_path_at(AT_FDCWD, df_fn->name, &df_alt)",
+        "df_check_open_path_at(AT_FDCWD, df_fn->name, lookup_flags, &df_alt)",
     )
     hits.append("sys_chdir_filter_redir")
 
@@ -2150,7 +2150,7 @@ def patch_fs_open(root: Path) -> list[str]:
             "\ttmp = getname(filename);\n"
             "\tif (IS_ERR(tmp))\n"
             "\t\treturn PTR_ERR(tmp);\n\n"
-            "\tfd = df_check_open_path_at(dfd, tmp->name, &df_alt);\n"
+            "\tfd = df_check_open_path_at(dfd, tmp->name, (unsigned int)op.lookup_flags, &df_alt);\n"
             "\tif (fd) {\n"
             "\t\tputname(tmp);\n"
             "\t\treturn fd;\n"
@@ -2172,7 +2172,7 @@ def patch_fs_open(root: Path) -> list[str]:
             "\t\tputname(df_alt);\n"
             "\tputname(tmp);"
         ),
-        "df_check_open_path_at(dfd, tmp->name, &df_alt)",
+        "df_check_open_path_at(dfd, tmp->name, (unsigned int)op.lookup_flags, &df_alt)",
     )
     hits.append("do_sys_openat2_filter_redir")
     write_unix(p, text)
@@ -2195,7 +2195,7 @@ def patch_fs_stat(root: Path) -> list[str]:
             "retry:\n"
             "\tif (!IS_ERR_OR_NULL(filename)) {\n"
             "\t\tstruct filename *df_alt = NULL;\n\n"
-            "\t\terror = df_check_open_path_at(dfd, filename->name, &df_alt);\n"
+            "\t\terror = df_check_open_path_at(dfd, filename->name, lookup_flags, &df_alt);\n"
             "\t\tif (error)\n"
             "\t\t\tgoto out;\n"
             "\t\tif (df_alt) {\n"
@@ -2210,7 +2210,7 @@ def patch_fs_stat(root: Path) -> list[str]:
             "\t\terror = filename_lookup(dfd, filename, lookup_flags, &path, NULL);\n"
             "\t}"
         ),
-        "df_check_open_path_at(dfd, filename->name, &df_alt)",
+        "df_check_open_path_at(dfd, filename->name, lookup_flags, &df_alt)",
     )
     text = replace_in_function(
         text,
