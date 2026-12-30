@@ -1488,7 +1488,7 @@ bool df_kernfs_seq_show(struct seq_file *sf, struct kernfs_node *kn)
 	return handled;
 }
 
-/* Intercept sysfs bin_attribute reads (e.g. /sys/firmware/devicetree/base/*) */
+/* Intercept sysfs bin_attribute reads (e.g. /sys/firmware/devicetree/base/...) */
 bool df_kernfs_bin_read(struct kernfs_node *kn, char *buf, size_t count,
 			loff_t pos, ssize_t *out_len)
 {
@@ -1768,8 +1768,8 @@ bool df_should_filter_path_name(const char *path_str)
 
 struct filename *df_maybe_redirect_prop_at(int dfd, const char *orig_name)
 {
-	char norm_buf[512];
-	char alt[512];
+	char norm_buf[384];
+	char alt[384];
 	const char *np, *rest;
 	size_t orig_len = 0, rest_len;
 	struct filename *fn = NULL;

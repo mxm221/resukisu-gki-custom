@@ -630,18 +630,24 @@ static int df_auth_cmd_load_grant(void __user *arg)
 		goto out;
 	}
 	if (g_auth_grant_valid) {
+		u32 last_idx = (g_auth_grant_nonce_idx + DF_GRANT_NONCE_RING - 1U) % DF_GRANT_NONCE_RING;
 		for (i = 0; i < DF_GRANT_NONCE_RING; i++) {
 			if (g_auth_grant_nonces[i][0] &&
 			    strlen(g_auth_grant_nonces[i]) == l_nonce &&
 			    memcmp(g_auth_grant_nonces[i], t_nonce, l_nonce) == 0) {
+				bool same_live = (caller_uid == 0 && i == last_idx &&
+						  k_now < g_auth_grant_exp_ktime &&
+						  (u32)epoch_val == g_auth_epoch &&
+						  iat_sec == g_auth_last_iat_sec &&
+						  exp_sec == g_auth_last_exp_sec);
 				write_unlock_irqrestore(&g_auth_lock, flags);
-				ret = -EACCES; /* replay */
+				ret = same_live ? 0 : -EACCES; /* idempotent live reload vs replay */
 				goto out;
 			}
 		}
 		if ((u32)epoch_val == g_auth_epoch &&
 		    (iat_sec < g_auth_last_iat_sec ||
-		     (iat_sec == g_auth_last_iat_sec && exp_sec <= g_auth_last_exp_sec))) {
+		     (iat_sec == g_auth_last_iat_sec && exp_sec < g_auth_last_exp_sec))) {
 			write_unlock_irqrestore(&g_auth_lock, flags);
 			df_auth_record_deny(caller_uid, 105, "grant_stale", NULL);
 			ret = -EACCES;
