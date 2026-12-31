@@ -50,7 +50,7 @@ on:
       build_time:
         required: false
         type: string
-        default: "Sun Dec 01 08:10:00 UTC 2024"
+        default: "Thu Oct 15 05:03:47 UTC 2026"
 
       # ==================== 功能开关 ====================
       use_zram:
@@ -1318,7 +1318,7 @@ jobs:
 
             if [ "${{ inputs.kernel_version }}" = "6.1" ]; then
               # 6.1：通过 setlocalversion 注入版本名称（旧格式）
-              KMI_LOCAL="-android14-11-gbd23337e42e7-ab14791245"
+              KMI_LOCAL="-android14-11-g685790ab5382-ab16614533"
               sed -i "\$s|echo \"\$res\"|echo \"${KMI_LOCAL}\"|" ./scripts/setlocalversion 2>/dev/null || true
               sed -i "/^CONFIG_LOCALVERSION=/ s/=\"[^\"]*\"/=\"${KMI_LOCAL}\"/" ./arch/arm64/configs/gki_defconfig 2>/dev/null || true
             else
